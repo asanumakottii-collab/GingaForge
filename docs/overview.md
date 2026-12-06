@@ -26,7 +26,7 @@ flowchart TD
 | 読み込み | キャッシュの条件とチェックサムを確かめて読む | `gaia_catalog.iter_flux_bins` |
 | 集計 | 空の区画の光量を、原板上のセルごとの必要な開口面積にする | `EtchingBuilder.add_bin` |
 | 強調 | 背景に相当する明るさを差し引く | `EtchingBuilder._enhance_milky_way` |
-| フェード | 銀経240度・120度へ向けて光量を0にする | `EtchingBuilder._faded`、`fade_gain` |
+| フェード | 銀経320度・120度へ向けて光量を0にする | `EtchingBuilder._faded`、`fade_gain` |
 | 描画 | 開口面積を穴または画像にする | `EtchingBuilder.build` / `build_raster` |
 | 書き出し | 用紙に配置してSVG・PDFにする | `plate_writer` |
 
@@ -36,20 +36,19 @@ flowchart TD
 
 | 用語 | 意味 |
 |---|---|
-| 原板 | 投影機に入れる1枚分の円形の版。N0・N1・S0・S1の4枚で担当領域を覆う |
+| 原板（原板） | 投影機に入れる1枚分の円形の版。N0・N1・S0・S1の4枚で担当領域を覆う |
 | 集計ビン | Gaiaの光量を合計する空の区画（同梱設定は銀経・銀緯0.1度） |
 | セル | 原板上で光量をまとめる正方形の区画（`cell-size-mm`） |
 | 開口面積 | 光を通す面積。投影の明るさはこの面積に比例するものとして扱う |
 | 開口率 | セルの必要な開口面積 ÷ セルの面積 |
-| 列 | 用紙を横に等分した区画。列ごとに設定を変えて原板を比べられる（`column.count`） |
-| 行 | 用紙を縦に等分した区画。2行目以降は1行目のコピー（`row.count`） |
+| 列 | 用紙を横に等分した区画。`plate.select` の原板を上から並べる。列ごとに設定を変えて比べられる（`column.count`） |
 
 ## 方式とコマンド
 
 | コマンド | 用途 | 設定ファイル | 出力（同梱設定） |
 |---|---|---|---|
-| `gaia-etch` | 金属エッチング | `gaia-etch.properties` | `output/gaia-etch/inverted/gaia-etch-*.svg`・`.pdf` |
-| `gaia-ohp` | OHPフィルム印刷 | `gaia-ohp.properties` | `output/gaia-ohp/inverted/gaia-ohp-*.svg`・`.pdf` |
+| `gaia-etch` | 金属エッチング | `gaia-etch.properties` | `output/gaia-etch/inverted/gaia-etch.pdf`・`gaia-etch-*.svg` |
+| `gaia-ohp` | OHPフィルム印刷 | `gaia-ohp.properties` | `output/gaia-ohp/inverted/gaia-ohp.pdf`・`gaia-ohp-*.svg` |
 
 `gingaforge gaia-ohp` は `gingaforge gaia-etch -f gaia-ohp.properties` と同じです。
 `gingaforge` コマンドは `python -m gingaforge` でも実行できます。
@@ -74,7 +73,7 @@ flowchart TD
 |---|---|
 | `-f <設定ファイル>` | 別の設定ファイルを使う（相対パスは実行時のフォルダが基準） |
 | `-svg` / `-pdf` | SVGのみ / PDFのみ出力。省略時は両方 |
-| `-mirrored` | SVG・PDFを出力し、PDFの2ページ目に裏面印刷用の左右反転を追加 |
+| `-mirrored` | SVG・PDFを出力し、PDFの各ページの次に裏面印刷用の左右反転を追加（表1・裏1・表2・裏2…） |
 | `--download-gaia` | Gaiaの光量を取得してから生成 |
 
 `-svg`・`-pdf`・`-mirrored` は同時に指定できません。一覧は `gingaforge <コマンド> --help` で表示します。
@@ -89,42 +88,45 @@ flowchart TD
 
 | 原板 | 銀経の範囲 | 中心銀経 |
 |---|---|---|
-| S1 | 240度以上300度未満 | 270度 |
-| S0 | 300度以上360度未満 | 330度 |
-| N0 | 0度以上60度未満 | 30度 |
-| N1 | 60度以上120度未満 | 90度 |
+| S1 | 320度以上360度未満 | 340度 |
+| S0 | 0度以上40度未満 | 20度 |
+| N0 | 40度以上80度未満 | 60度 |
+| N1 | 80度以上120度未満 | 100度 |
 
-空では上の表の順につながり、銀経240度から0度を通って120度までの240度分を担当します。
+空では上の表の順につながり、銀経320度から0度を通って120度までの160度分を担当します。
 
 - 銀経は0度以上360度未満に正規化し、各区間は下端を含み上端を含みません（境界上の星が重複しないため）。
-- 銀経120度以上240度未満、および銀緯±20度の外は対象外です。
-- N/Sは用紙の上段/下段の識別子で、赤緯・銀緯の正負を意味しません。
+- 銀経120度以上320度未満、および銀緯±20度の外は対象外です。
+- N/Sは原板の名前の一部で、赤緯・銀緯の正負を意味しません。
 - 中心配置の投影機に加えて、偏心投影機（`projector-horizontal`・`projector-vertical`）にも対応します。投影の計算は [gaia.md](gaia.md#投影) を参照してください。
 - 恒星原板は別プロジェクトの [OTL](https://github.com/asanumakottii-collab/Orb-Transform-Library) が担当します。
 
 ## 用紙の配置
 
-用紙はA4縦で、上半分がN、下半分がSの段です。番号（0・1）の並べ方は `plate.column`・`plate.row` で決まり、
-1用紙に入らない番号は次の用紙へ送ります。作る原板は `plate.select` で選びます。同梱の設定はどちらも `N0, N1` です。
+用紙はA4縦です。用紙を `column.count` 列に等分し、各列に `plate.select` の原板を、書いた順に上から1枚ずつ並べます。
 
-選ばなかった原板の場所は空きます。
+| 設定 | 意味 | 省略時 |
+|---|---|---|
+| `plate.select` | 作る原板と、上からの並び順 | 全原板を空でつながる順（N1, N0, S0, S1） |
+| `plate.repeat` | その並びを1列の中で何回繰り返すか（2回目以降はコピー） | 1 |
+| `plate.per-column` | 1列に並べる枚数。超えた分は次の用紙へ | 全部を1用紙に |
+| `column.count` | 列の数。列ごとに設定を変えられる | 1 |
+| `plate.frame-diameter` | 原板の直径（mm） | 上限 − 10 mm |
 
-同梱の `gaia-etch` は `plate.column = 1`、`plate.row = 1` で2用紙に、
-`gaia-ohp` は `plate.column = 1`、`plate.row = 2`、`column.count = 3`、`row.count = 2` で1用紙に並べます。
-`row.count` が2以上のときは原板のない段の場所を行に取らないため、`gaia-ohp` の下半分は2行目のコピーになります。
+1枚の大きさの上限は、横が 210 mm ÷ `column.count`、縦が 297 mm ÷ 1列の枚数（`plate.per-column`、省略時は選んだ数 × `plate.repeat`）です。
+
+同梱の `gaia-etch` は1列に N1・N0 の2枚、`gaia-ohp` は3列に N1・N0・S0 の3枚ずつを、それぞれ1用紙に並べます。
 
 ```
- gaia-etch-0       gaia-etch-1                    gaia-ohp-0
-+-----------+     +-----------+                  +-----------------+
-|    N0     |     |    N1     |                  | N0   | N0  | N0  |
-|           |     |           |                  | N1   | N1  | N1  |
-|-----------|     |-----------|                  |------+-----+-----|
-|   (S0)    |     |   (S1)    |                  | N0   | N0  | N0  |
-|           |     |           |                  | N1   | N1  | N1  |
-+-----------+     +-----------+                  +-----------------+
-                                                   #1     #2    #3
-
-（ ）は同梱の plate.select で選んでいない原板
+ gaia-etch-0       gaia-ohp-0
++-----------+     +-----------------+
+|    N1     |     | N1   | N1  | N1  |
+|           |     |      |     |     |
+|-----------|     | N0   | N0  | N0  |
+|    N0     |     |      |     |     |
+|           |     | S0   | S0  | S0  |
++-----------+     +-----------------+
+                    #1     #2    #3
 ```
 
 PDFは倍率100%・「用紙に合わせる」なしで印刷してください。詳しい決まりは
@@ -143,7 +145,8 @@ output/
   gaia-ohp/inverted/        gaia-ohp.properties の出力（color.invert = yes）
 ```
 
-ファイル名は `<設定ファイル名>-<用紙番号>.svg`・`.pdf` です。`-mirrored` でも別のファイルは作らず、同じPDFの2ページ目に左右反転を追加します。
+PDFは全用紙を1つのファイル `<設定ファイル名>.pdf` に、用紙の順にページとして入れます。SVGは1ファイル1用紙で、`<設定ファイル名>-<用紙番号>.svg` です。
+`-mirrored` では、各用紙の次のページにその左右反転を置きます（表1・裏1・表2・裏2…）。両面印刷すると、各用紙の裏にその反転が来ます。
 
 設定ごとにフォルダが分かれるため、ある設定の生成が別の設定の原板を上書きすることはありません。
 既存の原板を残したまま試す場合は、設定ファイルを同じフォルダに別名でコピーして指定します。
@@ -171,7 +174,7 @@ from gingaforge.gaia_etch import generate
 generate("gaia-ohp.properties", formats=("svg", "pdf-mirrored"))
 ```
 
-`formats` には `"svg"`・`"pdf"`・`"pdf-mirrored"` を指定します。`"pdf-mirrored"` は `"pdf"` と同じファイルに2ページ目を加えるものなので、`"pdf"` と一緒には指定しません。
+`formats` には `"svg"`・`"pdf"`・`"pdf-mirrored"` を指定します。`"pdf-mirrored"` は `"pdf"` と同じファイルに裏面のページを加えるものなので、`"pdf"` と一緒には指定しません。
 `download=True` で `--download-gaia` と同じ動作になります。
 
 ## コードの構成
