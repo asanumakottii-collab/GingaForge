@@ -4,14 +4,14 @@
 
 <p align="center">
   <strong>Gaiaの観測データから、プラネタリウムの天の川原板をつくる。</strong><br>
-  Generate Milky Way projection plates for planetarium projectors from Gaia DR3.
+  Generate Milky Way projection plates for planetarium projectors from Gaia DR4.
 </p>
 
 <p align="center">
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-f4ead7?style=flat-square&labelColor=0a0e1a" alt="Python 3.11+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Code-GPL--2.0--or--later-f4ead7?style=flat-square&labelColor=0a0e1a" alt="Code: GPL-2.0-or-later"></a>
   <a href="NOTICE"><img src="https://img.shields.io/badge/Plates-CC%20BY--NC%203.0%20IGO-f4ead7?style=flat-square&labelColor=0a0e1a" alt="Plates: CC BY-NC 3.0 IGO"></a>
-  <a href="https://www.cosmos.esa.int/web/gaia/dr3"><img src="https://img.shields.io/badge/Data-Gaia%20DR3-f4ead7?style=flat-square&labelColor=0a0e1a" alt="Data: Gaia DR3"></a>
+  <a href="https://www.cosmos.esa.int/web/gaia/dr4"><img src="https://img.shields.io/badge/Data-Gaia%20DR4-f4ead7?style=flat-square&labelColor=0a0e1a" alt="Data: Gaia DR4"></a>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 > フィルムへの印刷とドームでの投影は、まだ試していません。
 
 **GingaForge** は、銀河投影機（ぎんとう）用の天の川原板を生成するPythonライブラリです。
-Gaia DR3の星の光を0.1度ごとに合計し、暗黒帯の筋や渦まで見える天の川に仕上げて、金属エッチングやOHPフィルム印刷でそのまま使えるSVG・PDFにします。
+Gaia DR4の星の光を0.1度ごとに合計し、暗黒帯の筋や渦まで見える天の川に仕上げて、金属エッチングやOHPフィルム印刷でそのまま使えるSVG・PDFにします。
 
 ![天の川原板のプレビュー。左からS1、S0、N0、N1](docs/images/plates.png)
 
@@ -62,7 +62,7 @@ python3 -m venv .venv
 .venv/bin/gingaforge gaia-ohp
 ```
 
-生成物は `output/<設定ファイル名>/` に保存されます。光量の取得には10〜20分かかります。
+生成物は `output/<設定ファイル名>/` に保存されます。光量の取得には30分ほど、Archiveが混んでいると2時間以上かかります（取得は1回だけで、途中で止めても続きから再開できます）。
 
 > [!IMPORTANT]
 > PDFは **倍率100%・「用紙に合わせる」なし** で印刷してください。原板の寸法が変わると、ドームに正しく投影できません。
@@ -96,7 +96,7 @@ python3 -m venv .venv
 
 ```mermaid
 flowchart LR
-    A["Gaia DR3<br/>星の光量と色"] --> B["0.1度ごとに<br/>集計"]
+    A["Gaia DR4<br/>星の光量と色"] --> B["0.1度ごとに<br/>集計"]
     B --> C["明るさの調整<br/>背景の差し引き"]
     C --> E["細かい構造<br/>端のフェード"]
     E --> H["平らな原板へ<br/>投影"]

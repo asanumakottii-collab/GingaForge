@@ -16,10 +16,12 @@ from io import StringIO
 from unittest.mock import patch
 
 from gingaforge import gaia_catalog
-from gingaforge.gaia_catalog import (COLOR_WEIGHTS, CSV_COLUMNS, FLUX_COLUMNS, GaiaSettings, build_query, download_gaia,
-                                     file_sha256, load_sky, _request, _TimeLimitExceeded, _votable_to_csv)
+from gingaforge.gaia_catalog import (BLOCK_LEVEL, COLOR_WEIGHTS, CSV_COLUMNS, FLUX_COLUMNS, SMALLEST_BLOCK_LEVEL, GaiaSettings,
+                                     build_query, download_gaia, file_sha256, load_sky, sky_blocks, _request, _TimeLimitExceeded,
+                                     _votable_to_csv)
 from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings, dither_pixels, soft_limit
 from gingaforge.gaia_etch import GalaxyTransformer, main
+from gingaforge.healpix import block_number, source_id_range
 from gingaforge.models import SpherePosition
 from gingaforge.sky_light import CHECK_REGIONS, LightSettings, finish_light, _solid_angle
 import numpy as np
@@ -36,22 +38,31 @@ def lens_at_projector(horizontal=0., vertical=0., lens=50.):
     return GalaxyTransformer(.1, 6500. * k, horizontal * k, vertical * k, 0., lens)
 
 
+def write_files(directory, contents):
+    """``{ファイル名: [(銀経, 銀緯, 天体数, 光量, ...), ...]}`` の集計CSVを書き、``{ファイル名: チェックサム}`` を返す。"""
+    for name, rows in contents.items():
+        with gzip.open(Path(directory) / name, "wt", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(CSV_COLUMNS)
+            writer.writerows(rows)
+    return {name: file_sha256(Path(directory) / name) for name in contents}
+
+
 def write_cache(directory, cells, settings=None):
     """``[(銀経, 銀緯, 光量, 天体数), ...]`` から検証可能なGaiaキャッシュを作る。
 
-    空全体を1つの区画とし、どの星も BP−RP = 1 で structure-limit より暗い（どの列も同じ値になる）とする。
+    全部のビンを1つ目の区画に入れ、ほかの区画は空にする。
+    どの星も BP−RP = 1 で structure-limit より暗い（どの列も同じ値になる）とする。
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     settings = settings or GaiaSettings(directory)
-    path = directory / "tile.csv.gz"
-    with gzip.open(path, "wt", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(CSV_COLUMNS)
-        writer.writerows([l, b, count, *[flux] * len(FLUX_COLUMNS)] for l, b, flux, count in cells)
-    rows, columns = settings.shape
+    sums = write_files(directory, {
+        "cells.csv.gz": [[l, b, count, *[flux] * len(FLUX_COLUMNS)] for l, b, flux, count in cells], "empty.csv.gz": []})
+    names = ["cells.csv.gz", *["empty.csv.gz"] * (len(sky_blocks()) - 1)]
     manifest = {"complete": True, "selection": settings.provenance(),
-                "files": [{"name": path.name, "bins": [0, columns, 0, rows], "sha256": file_sha256(path)}]}
+                "files": [{"name": name, "block": list(block), "sha256": sums[name]}
+                          for name, block in zip(names, sky_blocks())]}
     (directory / "manifest.json").write_text(json.dumps(manifest))
     return directory
 
@@ -497,38 +508,50 @@ class GaiaInputTests(unittest.TestCase):
             self.assertEqual(expected, GaiaSettings.from_properties(
                 {"galaxy.gaia.bright-limit": bright, "galaxy.gaia.faint-limit": faint}, Path("unused")).structure)
 
-    def test_tiles_cover_every_bin_exactly_once(self):
-        for step in (.05, .1, .125, 1.):
-            with self.subTest(step=step):
-                settings = GaiaSettings(Path("unused"), sky_step=step)
-                covered = np.zeros(settings.shape, int)
-                for i0, i1, j0, j1 in settings.tiles():
-                    covered[j0:j1, i0:i1] += 1
-                self.assertTrue((covered == 1).all())
-                self.assertEqual(64, len(settings.tiles()))
-                edges = [settings.tile_edges(tile) for tile in settings.tiles()]
-                self.assertEqual((320., 330., -20., -10.), edges[0])
-                self.assertEqual((110., 120., 10., 20.), edges[-1])
-                # 0度と360度の境目では、360度以上や負の銀経を照会しない。
-                self.assertIn((350., 360., 0., 10.), edges)
-                self.assertIn((0., 10., 0., 10.), edges)
+    def test_blocks_cover_the_sky_and_its_edges_exactly_once(self):
+        ranges = sorted(source_id_range(*block) for block in sky_blocks())
+        self.assertTrue(all(first[1] <= second[0] for first, second in zip(ranges, ranges[1:])))
+        starts, ends = np.array(ranges).T
+        # 担当領域の端から0.4度外側までの、どこにある星も、どれか1つの区画の番号の範囲に入る。
+        longitudes, latitudes = np.meshgrid(np.linspace(319.6, 480.4, 1609), np.linspace(-20.4, 20.4, 409))
+        ids = block_number(longitudes, latitudes, 12) << 35
+        found = np.searchsorted(starts, ids, side="right") - 1
+        self.assertTrue(((found >= 0) & (ids < ends[found])).all())
+        # 担当領域は6271平方度。区画1つは約54平方度なので、余分に照会する区画は端の周りだけ。
+        self.assertEqual(154, len(ranges))
 
     def test_queries_use_flux_and_color_without_sampling(self):
         settings = GaiaSettings(Path("unused"))
-        queries = [build_query(settings, tile) for tile in settings.tiles()]
-        self.assertEqual(64, len(set(queries)))
+        queries = [build_query(settings, block) for block in sky_blocks()]
+        self.assertEqual(len(sky_blocks()), len(set(queries)))
         for query in queries:
-            self.assertIn("SUM(POWER(10.0, -0.4 * (phot_g_mean_mag - 7.5))) AS flux,", query)
+            self.assertIn("SUM(POWER(10.0, -0.4 * (g - 7.5))) AS flux,", query)
             self.assertIn("COUNT(*)", query)
             self.assertNotIn("TOP", query)
-            self.assertIn("phot_g_mean_mag > 7.5 AND phot_g_mean_mag <= 21", query)
-        self.assertIn("l >= 0 AND l < 10 AND b >= -20 AND b < -10", queries[16])
+            self.assertIn("g > 7.5 AND g <= 21", query)
+            self.assertIn("(a.l >= 320 OR a.l < 120)", query)
+            self.assertIn("a.b >= -20 AND a.b < 20", query)
+        # 2つの表のどちらも、番号の範囲で絞る。
+        query = build_query(settings, (5, 7195))
+        for table in "ap":
+            self.assertIn(f"{table}.source_id >= 4050424914866339840 AND {table}.source_id < 4050987864819761152", query)
+
+    def test_queries_leave_out_false_and_repeated_sources(self):
+        query = build_query(GaiaSettings(Path("unused")), sky_blocks()[0])
+        self.assertIn("a.spurious_class = 0", query)
+        self.assertIn("(a.astrometric_duplicate_source_id IS NULL OR a.astrometric_duplicate_source_id = a.source_id)", query)
+        # 明るい星のまわりの像のかけらを数えないように、19等までは確かな天体だけにする。
+        chosen = re.search(r"g <= 21\nAND \((.*)\)\nGROUP", query)[1]
+        self.assertEqual("in_gaia_source = 'true' OR g > 19", chosen)
+        self.assertIn("a.in_gaia_source\nFROM gaiadr4.all_source_astrometry AS a", query)
+        # 測光の表に等級のない星も、およその等級で数える。
+        self.assertIn("COALESCE(p.phot_g_mean_mag, a.raw_g_mean_mag) AS g", query)
 
     def test_faint_star_light_is_selected_by_magnitude(self):
         for limit in (17., 15.5):
-            query = build_query(GaiaSettings(Path("unused"), structure=limit), (0, 100, 0, 100))
-            factor = re.search(r"SUM\(POWER\(10\.0, -0\.4 \* \(phot_g_mean_mag - 7\.5\)\) \* (CEILING\(.*\))\) AS flux_faint", query)[1]
-            chosen = lambda magnitude: eval(factor.replace("phot_g_mean_mag", str(magnitude)), {"CEILING": math.ceil})
+            query = build_query(GaiaSettings(Path("unused"), structure=limit), (4, 1000))
+            factor = re.search(r"SUM\(POWER\(10\.0, -0\.4 \* \(g - 7\.5\)\) \* (CEILING\(.*\))\) AS flux_faint", query)[1]
+            chosen = lambda magnitude: eval(factor, {"CEILING": math.ceil, "g": magnitude})
             # 限界等級ちょうどの星は含まず、少しでも暗い星は含む。
             self.assertEqual([0, 0, 1, 1], [chosen(g) for g in (7.51, limit, limit + 1e-6, 21.)])
 
@@ -536,7 +559,7 @@ class GaiaInputTests(unittest.TestCase):
         # Masana et al. (2021) の表1の定数項と一致し、BP−RP = 1 の星の重みが1になる。
         for name, constant in (("flux_scotopic", .40714), ("flux_v", .15969)):
             self.assertAlmostEqual(constant, -sum(COLOR_WEIGHTS[name]), places=4)
-            query = build_query(GaiaSettings(Path("unused")), (0, 100, 0, 100))
+            query = build_query(GaiaSettings(Path("unused")), (4, 1000))
             exponent = re.search(r"EXP\((.*?)\)\) AS " + name, query.replace("\n", " ").split("AS flux_color")[1]
                                  if name == "flux_scotopic" else query.split("AS flux_scotopic")[1].replace("\n", " "))[1]
             weight = lambda color: math.exp(eval(re.sub(r"POWER\(bp_rp, (\d)\)", rf"({color})**\1", exponent)))
@@ -557,26 +580,28 @@ class GaiaInputTests(unittest.TestCase):
                 + "".join("<TR>" + "".join(f"<TD>{value}</TD>" for value in row) + "</TR>" for row in rows)
                 + f'</TABLEDATA></DATA></TABLE><INFO name="QUERY_STATUS" value="{status}"/></RESOURCE></VOTABLE>')
 
-    def convert(self, directory, rows, tile, status="OK"):
-        source, target = Path(directory) / "data.xml", Path(directory) / "tile.csv.gz"
+    def convert(self, directory, rows, status="OK", name="block.csv.gz"):
+        source, target = Path(directory) / "data.xml", Path(directory) / name
         source.write_text(self.votable(rows, status))
-        return _votable_to_csv(source, target, GaiaSettings(Path(directory)), tile), target
+        return _votable_to_csv(source, target, GaiaSettings(Path(directory))), target
 
     def test_votable_overflow_never_accepted_as_complete(self):
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "OVERFLOW"):
-            self.convert(directory, [("300.0", "200.0", 16, *[.01] * 5)], (700, 800, 200, 300), "OVERFLOW")
+            self.convert(directory, [("300.0", "200.0", 16, *[.01] * 5)], "OVERFLOW")
 
     def test_votable_with_bad_bins_is_rejected(self):
         good = ("300.0", "200.0", 16, *[.01] * 5)
         for rows, message in (([good, good], "重複"),
                               ([("300.5", *good[1:])], "整数"),
-                              ([("299.0", *good[1:])], "不正"),  # 区画の外（銀経）
-                              ([(good[0], "300.0", *good[2:])], "不正"),  # 区画の外（銀緯）
+                              ([("1200.0", *good[1:])], "不正"),  # 担当領域の外（銀経120度）
+                              ([("3199.0", *good[1:])], "不正"),  # 担当領域の外（銀経319.9度）
+                              ([(good[0], "400.0", *good[2:])], "不正"),  # 担当領域の外（銀緯）
+                              ([(good[0], "-1.0", *good[2:])], "不正"),
                               ([(*good[:3], 0, *good[4:])], "不正"),
                               ([(*good[:4], -.01, *good[5:])], "不正")):
             with (self.subTest(rows=rows), tempfile.TemporaryDirectory() as directory,
                   self.assertRaisesRegex(ValueError, message)):
-                self.convert(directory, rows, (700, 800, 200, 300))
+                self.convert(directory, rows)
 
     def test_verified_cache_and_selection_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -584,42 +609,52 @@ class GaiaInputTests(unittest.TestCase):
             settings = GaiaSettings(directory)
             # 銀経30.05度・銀緯0.05度。隣のビンには色の分かる天体がなく、色の付いた合計は空欄やNaNで返る。
             counts, target = self.convert(directory, [("300.0", "200.0", 16, .01, .002, .008, .006, .007),
-                                                      ("301.0", "200.0", 2, .003, "0.0", "", "NaN", "")], (700, 800, 200, 300))
+                                                      ("301.0", "200.0", 2, .003, "0.0", "", "NaN", "")])
             self.assertEqual((2, 18), counts)
-            tile = {"name": target.name, "bins": [700, 800, 200, 300], "sha256": file_sha256(target)}
-            other = directory / "empty.csv.gz"
-            with gzip.open(other, "wt") as stream:
-                stream.write(",".join(CSV_COLUMNS) + "\n")
-            empty = [{"name": other.name, "bins": bins, "sha256": file_sha256(other)}
-                     for bins in ([0, 700, 0, 400], [800, 1600, 0, 400], [700, 800, 0, 200], [700, 800, 300, 400])]
+            # 区画の境目にある同じビンの星が、隣の区画からも返る。
+            _, neighbour = self.convert(directory, [("300.0", "200.0", 4, .03, .01, .02, .01, .01)], name="next.csv.gz")
+            sums = {**write_files(directory, {"empty.csv.gz": []}),
+                    **{path.name: file_sha256(path) for path in (target, neighbour)}}
+            names = [target.name, neighbour.name, *["empty.csv.gz"] * (len(sky_blocks()) - 2)]
+            files = [{"name": name, "block": list(block), "sha256": sums[name]}
+                     for name, block in zip(names, sky_blocks())]
 
             def write(files, **changes):
                 (directory / "manifest.json").write_text(json.dumps(
                     {"complete": True, "selection": settings.provenance(), "files": files, **changes}))
 
-            write([tile, *empty])
+            write(files)
             sky = load_sky(settings)
             self.assertEqual(set(FLUX_COLUMNS), set(sky))
             self.assertEqual({(400, 1600)}, {grid.shape for grid in sky.values()})
-            self.assertEqual([.01, .002, .008, .006, .007], [sky[name][200, 700] for name in FLUX_COLUMNS])
+            np.testing.assert_allclose([sky[name][200, 700] for name in FLUX_COLUMNS], [.04, .012, .028, .016, .017])
             self.assertEqual([.003, 0., 0., 0., 0.], [sky[name][200, 701] for name in FLUX_COLUMNS])
             self.assertEqual(2, np.count_nonzero(sky["flux"]))
             for changed in ({"faint": 18}, {"structure": 16.}):
                 with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "--download-gaia"):
                     load_sky(GaiaSettings(directory, **changed))
+            # 1つの区画（銀河中心のある所）を4つに分けて取ったものは、4つそろっていれば使える。
+            number = int(block_number(0., 0., BLOCK_LEVEL))
+            whole = next(entry for entry in files if entry["block"][1] == number)
+            others = [entry for entry in files if entry is not whole]
+            parts = [{**whole, "block": [BLOCK_LEVEL + 1, 4 * number + part]} for part in range(4)]
+            write([*others, *parts])
+            np.testing.assert_array_equal(sky["flux"], load_sky(settings)["flux"])
             # 区画が足りない・重なっている・取得の途中のデータは使わない。
-            for files, changes, message in (([tile, *empty[1:]], {}, "1回ずつ"),
-                                            ([tile, *empty, empty[0]], {}, "1回ずつ"),
-                                            ([tile, *empty], {"complete": False}, "--download-gaia")):
-                write(files, **changes)
+            for changed, changes, message in ((others, {}, "1回ずつ"),
+                                              ([*files, whole], {}, "1回ずつ"),
+                                              ([*files, parts[0]], {}, "1回ずつ"),
+                                              ([*others, *parts[1:]], {}, "1回ずつ"),
+                                              (files, {"complete": False}, "--download-gaia")):
+                write(changed, **changes)
                 with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                     load_sky(settings)
-            write([tile, *empty])
+            write(files)
             target.write_bytes(b"broken")
             with self.assertRaisesRegex(ValueError, "チェックサム"):
                 load_sky(settings)
 
-    def test_cache_outside_its_tile_is_rejected(self):
+    def test_cache_outside_the_sky_or_without_light_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = GaiaSettings(Path(directory))
             for cell in ((130.05, .05, .01, 1), (30.05, 20.05, .01, 1), (30.05, .05, -.01, 1), (30.05, .05, 0., 1)):
@@ -628,64 +663,140 @@ class GaiaInputTests(unittest.TestCase):
                     load_sky(settings)
 
     def fake_archive(self, queries, too_large):
-        """1度のビンごとに1天体・光量 1 + 銀経 + (銀緯+20)/100 を返すESAの代わり。too_large(幅, 高さ, 下端) なら時間切れ。"""
-        def download(query, target, maxrec):
+        """1度ごとのビンの4隅の近くに1天体ずつ、合わせて光量 1 + 銀経 + (銀緯+20)/100 を置いたESAの代わり。
+
+        区画の番号の範囲に入る天体だけを集計して返す。too_large(レベル, 番号) なら時間切れにする。
+        """
+        corners = np.array([.1, .9])
+        lon, lat = (grid.ravel() for grid in np.meshgrid((np.arange(320, 480)[:, None] + corners).ravel() % 360,
+                                                         (np.arange(-20, 20)[:, None] + corners).ravel()))
+        ids = block_number(lon, lat, 12) << 35
+
+        def download(query, target):
             queries.append(query)
-            lon_min, lon_max, lat_min, lat_max = map(int, re.search(
-                r"l >= (\S+) AND l < (\S+) AND b >= (\S+) AND b < (\S+)", query).groups())
-            if too_large(lon_max - lon_min, lat_max - lat_min, (lon_min, lat_min)):
+            first, last = map(int, re.search(r"a\.source_id >= (\d+) AND a\.source_id < (\d+)", query).groups())
+            level = 12 - (int(math.log2(last - first)) - 35) // 2
+            if too_large(level, first >> (35 + 2 * (12 - level))):
                 raise _TimeLimitExceeded("Gaia TAP ABORTED")
-            rows = [(lon, lat + 20, 1, *[1 + lon + (lat + 20) / 100] * len(FLUX_COLUMNS))
-                    for lon in range(lon_min, lon_max) for lat in range(lat_min, lat_max)]
-            self.assertLess(len(rows), maxrec)
-            Path(target).write_text(self.votable(rows))
+            inside = (first <= ids) & (ids < last)
+            stars = Counter(zip(np.floor(lon[inside]).astype(int).tolist(), np.floor(lat[inside]).astype(int).tolist()))
+            Path(target).write_text(self.votable([
+                (l, b + 20, count, *[count / 4 * (1 + l + (b + 20) / 100)] * len(FLUX_COLUMNS))
+                for (l, b), count in stars.items()]))
             return "https://example.invalid/job"
         return patch.object(gaia_catalog, "_download_votable", download)
 
-    def test_download_splits_tiles_that_time_out_and_reuses_them(self):
+    def test_download_splits_blocks_that_time_out_and_reuses_them(self):
         with tempfile.TemporaryDirectory() as directory, patch("sys.stdout", new_callable=StringIO) as stdout:
             settings = GaiaSettings(Path(directory) / "new" / "gaia", sky_step=1.)
-            # 銀河中心の近くだけ、5度四方より大きいと時間切れになる。
-            crowded = lambda width, height, corner: width * height > 25 and corner in ((0, 0), (5, 0))
-            queries = []
-            with self.fake_archive(queries, crowded):
+            # 銀河中心のある区画だけ、はじめの大きさでも、4つに分けた大きさでも時間切れになる。
+            crowded = [(level, int(block_number(0., 0., level))) for level in (BLOCK_LEVEL, BLOCK_LEVEL + 1)]
+            total, queries = len(sky_blocks()), []
+            with self.fake_archive(queries, lambda *block: block in crowded):
                 download_gaia(settings)
-                # 64区画のうち1つが、10×10 → 5×10が2つ → 5×5が4つ に分かれる。
-                self.assertEqual(63 + 1 + 2 + 4, len(queries))
-                self.assertIn("64/64", stdout.getvalue())
+                # ほかの区画を全部試した後で4つに分ける。そのうち1つは、さらに4つに分ける。
+                self.assertEqual(total + 4 + 4, len(queries))
+                for (level, number), tried in zip(crowded, (queries[total:total + 4], queries[total + 4:])):
+                    self.assertEqual({build_query(settings, (level + 1, 4 * number + part)) for part in range(4)}, set(tried))
+                self.assertIn(f"{total}/{total}", stdout.getvalue())
+                self.assertEqual(2, stdout.getvalue().count("時間切れになった1区画を、4つずつに分けて"))
+                # 区画の境目で分かれたビンも、足し合わせると元の光量になる。
                 first = load_sky(settings)
-                np.testing.assert_allclose(first["flux"][:, 40], 1 + np.arange(40) / 100)
-                np.testing.assert_allclose(first["flux_v"][0], 1 + np.arange(320, 480) % 360)
+                expected = 1 + np.arange(320, 480) % 360 + np.arange(40)[:, None] / 100
+                for name in FLUX_COLUMNS:
+                    np.testing.assert_allclose(first[name], expected, rtol=1e-6)
                 # 取得済みなら通信しない。時間切れになった大きさも試し直さない。
                 queries.clear()
                 download_gaia(settings)
                 self.assertEqual([], queries)
                 # 1つ壊れたら、その区画だけ取り直す。
                 files = json.loads((settings.path / "manifest.json").read_text())["files"]
-                self.assertEqual(67, len(files))
+                self.assertEqual(total - 1 + 3 + 4, len(files))
                 (settings.path / files[5]["name"]).write_bytes(b"broken")
                 download_gaia(settings)
                 self.assertEqual([files[5]["query"]], queries)
                 np.testing.assert_array_equal(first["flux"], load_sky(settings)["flux"])
 
-    def test_download_gives_up_when_the_smallest_tile_times_out(self):
+    def test_download_can_continue_after_an_interruption(self):
         with tempfile.TemporaryDirectory() as directory, patch("sys.stdout", new_callable=StringIO):
             settings = GaiaSettings(Path(directory), sky_step=1.)
-            queries = []
-            with self.fake_archive(queries, lambda width, height, corner: corner == (320, -20)):
-                with self.assertRaisesRegex(RuntimeError, "ABORTED"):
+            total, queries, bad = len(sky_blocks()), [], sky_blocks()[100]
+            # 1つの区画が時間切れになり、分けた区画の1つでは通信のエラーになって、途中で止まる。
+            broken = build_query(settings, (bad[0] + 1, 4 * bad[1] + 1))
+            with self.fake_archive(queries, lambda *block: block == bad):
+                download = gaia_catalog._download_votable
+
+                def fail_once(query, target):
+                    if query == broken and queries.count(broken) == 0:
+                        queries.append(query)
+                        raise OSError("disconnected")
+                    return download(query, target)
+
+                with patch.object(gaia_catalog, "_download_votable", fail_once):
+                    with self.assertRaisesRegex(OSError, "disconnected"):
+                        download_gaia(settings)
+                    self.assertFalse((settings.path / "manifest.json").exists())
+                    # 前の実行で分けた区画は、分けた大きさのまま続きから取得する。
+                    queries.append("2回目")
                     download_gaia(settings)
-            # 途中までの取得を、完成したキャッシュとして残さない。
+            again = queries[queries.index("2回目") + 1:]
+            self.assertIn(broken, again)
+            self.assertNotIn(build_query(settings, bad), again)
+            self.assertLessEqual(len(again), 4)
+            self.assertEqual(total + 3, len(json.loads((settings.path / "manifest.json").read_text())["files"]))
+            load_sky(settings)
+
+    def test_download_gives_up_when_the_smallest_block_times_out(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stdout", new_callable=StringIO):
+            settings = GaiaSettings(Path(directory), sky_step=1.)
+            queries, bad = [], int(block_number(0., 0., BLOCK_LEVEL))
+            with self.fake_archive(queries, lambda level, number: number >> 2 * (level - BLOCK_LEVEL) == bad):
+                with self.assertRaisesRegex(RuntimeError, "もう一度実行"):
+                    download_gaia(settings)
+            # ほかの区画は全部取得しておく。途中までの取得を、完成したキャッシュとして残さない。
+            self.assertEqual(len(sky_blocks()) + sum(4 ** times for times in range(1, SMALLEST_BLOCK_LEVEL - BLOCK_LEVEL + 1)),
+                             len(queries))
             self.assertFalse((settings.path / "manifest.json").exists())
-            widths = {tuple(map(int, re.search(r"l >= 320 AND l < (\S+) AND b >= -20 AND b < (\S+)", q).groups()))
-                      for q in queries if "l >= 320 AND" in q and "b >= -20 AND" in q}
-            self.assertIn((321, -19), widths)
+
+    def test_download_tries_again_when_a_job_fails(self):
+        error, settings, block = gaia_catalog._JobFailed("Gaia TAP ERROR: no connection"), GaiaSettings(Path("unused")), (3, 100)
+        for failures in (0, 2, 4, 5):
+            with (self.subTest(failures=failures), patch("time.sleep") as sleep, patch("sys.stdout", new_callable=StringIO),
+                  patch.object(gaia_catalog, "_download_block", side_effect=[*[error] * failures, "entry"])):
+                if failures < 5:
+                    self.assertEqual("entry", gaia_catalog._fetch_block(settings, block))
+                else:
+                    # 何度やり直しても直らなければ、エラーの内容を示して止める。
+                    with self.assertRaisesRegex(RuntimeError, "no connection"):
+                        gaia_catalog._fetch_block(settings, block)
+                self.assertEqual(min(failures, 4), sleep.call_count)
+
+    def test_job_ends_as_a_result_a_time_limit_or_an_error(self):
+        url = gaia_catalog.TAP_URL + "/async/1"
+        with tempfile.TemporaryDirectory() as directory, patch("time.sleep"):
+            target = Path(directory) / "result.xml"
+            for phase, failure in (("COMPLETED", None), ("ABORTED", _TimeLimitExceeded), ("ERROR", gaia_catalog._JobFailed)):
+                pages = {"/phase": iter([b"QUEUED", b"EXECUTING", phase.encode()]), "/results/result": iter([b"<table/>"]),
+                         "/error": iter([b"no connection"])}
+
+                def request(address, data=None):
+                    response = BytesIO(b"" if data else next(pages[address.removeprefix(url)]))
+                    response.geturl = lambda: url
+                    return response
+
+                with self.subTest(phase=phase), patch.object(gaia_catalog, "_request", request):
+                    if failure:
+                        with self.assertRaisesRegex(failure, "no connection" if phase == "ERROR" else url):
+                            gaia_catalog._download_votable("SELECT 1", target)
+                    else:
+                        self.assertEqual(url, gaia_catalog._download_votable("SELECT 1", target))
+                        self.assertEqual("<table/>", target.read_text())
 
     def test_request_is_anonymous_and_retries_only_temporary_errors(self):
         def error(code):
             return urllib.error.HTTPError("https://example.invalid", code, "error", {}, None)
         for failures, calls in (([], 1), ([urllib.error.URLError("reset"), error(503)], 3), ([error(400)], 1),
-                                ([error(500)] * 3, 3)):
+                                ([error(500)] * 5, 5)):
             with (self.subTest(failures=failures), patch("time.sleep"),
                   patch("urllib.request.urlopen", side_effect=[*failures, "response"]) as urlopen):
                 if calls > len(failures):

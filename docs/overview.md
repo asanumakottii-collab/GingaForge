@@ -21,7 +21,7 @@ flowchart TD
 
 | 段階 | 内容 | 主な処理 |
 |---|---|---|
-| 取得 | Gaia DR3の全天体を0.1度ごとのビンに集計して保存する | `gaia_catalog.download_gaia` |
+| 取得 | Gaia DR4の全天体を0.1度ごとのビンに集計して保存する | `gaia_catalog.download_gaia` |
 | 読み込み | キャッシュの条件とチェックサムを確かめ、空全体の光量の地図にする | `gaia_catalog.load_sky` |
 | 光の仕上げ | V帯などの明るさに直し、拡散光を足し、背景を引き、細かい明暗を暗い星の光から取り、端を暗くする | `sky_light.finish_light` |
 | 集計 | 空のビンの光量を、原板上のセルごとの必要な開口面積にする | `EtchingBuilder.add_bin` |
@@ -37,7 +37,7 @@ flowchart TD
 |---|---|
 | 原板 | 投影機に入れる1枚分の円形の版。N0・N1・S0・S1の4枚で担当領域を覆う |
 | 集計ビン | Gaiaの光量を合計する空の範囲（同梱設定は銀経・銀緯0.1度） |
-| 区画 | `--download-gaia` が1回の照会で取得する空の範囲（10度四方） |
+| 区画 | `--download-gaia` が1回の照会で取得する空の範囲（約54平方度か、それを4つずつに分けたもの。Gaiaの天体の番号の順に並んだHEALPixの区画） |
 | 拡散光 | 星の光が塵で散乱された淡い光。Gaiaのカタログに写らないため、足すときは推定値を使う |
 | 細かい構造 | 暗黒帯の筋や渦など、数度より細かい明暗。`gaia-ohp` では17等より暗い星だけの光から取る |
 | セル | 原板上で光量をまとめる正方形の区画（`cell-size-mm`） |
@@ -202,7 +202,8 @@ docs/                      ドキュメント
 |---|---|---|
 | `cli.py` | 共通コマンド `gingaforge` | `main` |
 | `gaia_etch.py` | 設定の検査、原板の選択、列の展開、生成全体の進行、見え方の確認の表 | `generate`、`main` |
-| `gaia_catalog.py` | Gaia DR3の光量の取得、キャッシュの検証・読み込み | `GaiaSettings`、`download_gaia`、`load_sky` |
+| `gaia_catalog.py` | Gaia DR4の光量の取得、キャッシュの検証・読み込み | `GaiaSettings`、`download_gaia`、`load_sky` |
+| `healpix.py` | 銀経・銀緯から、Gaiaの天体の番号の順に並んだ区画（HEALPix）を求める | `block_number`、`source_id_range` |
 | `sky_light.py` | 空の光の仕上げ（明るさの測り方、拡散光、背景の差し引き、細かい構造、端のフェード） | `LightSettings`、`finish_light`、`CHECK_REGIONS` |
 | `galaxy_geometry.py` | 担当領域、原板の重なり、レンズの公式、投影・逆投影 | `REGIONS`、`GalaxyTransformer` |
 | `galaxy_etching.py` | セルへの集計、穴の配置、画像の作成 | `EtchingSettings`、`EtchingBuilder`、`soft_limit`、`gray_pixels`、`dither_pixels` |
@@ -221,4 +222,5 @@ docs/                      ドキュメント
 | `test_galaxy_transformer.py` | 座標変換、投影と逆投影、原板の書き出し |
 | `test_sky_light.py` | 明るさの測り方、拡散光、背景の差し引き、細かい構造、端のフェード、境目での明るさのつながり |
 | `test_gaia_etching.py` | 集計、原板の重なり、穴と画像の作成、列の配置、原板の選択、Gaiaの取得とキャッシュ、コマンド、同梱の設定 |
+| `test_healpix.py` | 実際のGaiaの天体の番号との一致、区画の広さと分け方 |
 | `test_integration.py` | 別プロセスで実行したコマンド（設定ファイル基準の入出力、`--help`、不正なオプション） |

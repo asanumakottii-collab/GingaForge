@@ -1,5 +1,5 @@
 # Copyright (C) 2026 東京大学地文研究会天文部; GPL-2.0-or-later
-"""Gaia DR3の光量からエッチング・OHP印刷用の天の川原板を生成する。既定でSVGとPDFの両方を出力する。
+"""Gaia DR4の光量からエッチング・OHP印刷用の天の川原板を生成する。既定でSVGとPDFの両方を出力する。
 
 ``render`` で、円形の穴（holes）か、開口率の階調（gray）・点描（dither）の画像かを選ぶ。
 ``plate.select`` の原板を、各列に上から順に並べる。``column.count`` を2以上にすると、
