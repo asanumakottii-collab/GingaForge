@@ -1,22 +1,27 @@
 import base64
 from collections import Counter
 import csv
+from dataclasses import replace
 import gzip
 from io import BytesIO
 import json
 import math
 from pathlib import Path
+import re
 import tempfile
 import unittest
+import urllib.error
 import xml.etree.ElementTree as ET
 from io import StringIO
 from unittest.mock import patch
 
-from gingaforge.gaia_catalog import (GaiaSettings, build_queries, iter_flux_bins, iter_flux_samples,
-                          _votable_to_csv, file_sha256)
-from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings, dither_pixels, fade_gain
+from gingaforge import gaia_catalog
+from gingaforge.gaia_catalog import (COLOR_WEIGHTS, CSV_COLUMNS, FLUX_COLUMNS, GaiaSettings, build_query, download_gaia,
+                                     file_sha256, load_sky, _request, _TimeLimitExceeded, _votable_to_csv)
+from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings, dither_pixels
 from gingaforge.gaia_etch import GalaxyTransformer, main
 from gingaforge.models import SpherePosition
+from gingaforge.sky_light import CHECK_REGIONS, LightSettings, finish_light, _solid_angle
 import numpy as np
 from PIL import Image
 
@@ -32,23 +37,27 @@ def lens_at_projector(horizontal=0., vertical=0., lens=50.):
 
 
 def write_cache(directory, cells, settings=None):
-    """``{領域番号: [(銀経, 銀緯, 光量, 天体数), ...]}`` から検証可能なGaiaキャッシュを作る。"""
+    """``[(銀経, 銀緯, 光量, 天体数), ...]`` から検証可能なGaiaキャッシュを作る。空全体を1つの区画とし、星の色は BP−RP = 1 とする。"""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     settings = settings or GaiaSettings(directory)
-    regions = GalaxyTransformer.LONGITUDE_REGIONS
-    files = []
-    for index in range(len(regions)):
-        path = directory / f"region-{index}.csv.gz"
-        with gzip.open(path, "wt", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(["l", "b", "relative_flux", "source_count"])
-            writer.writerows(cells.get(index, []))
-        files.append({"name": path.name, "sha256": file_sha256(path)})
-    manifest = {"complete": True, "files": files,
-                "selection": settings.provenance(regions, GalaxyTransformer.LATITUDE_LIMIT)}
+    path = directory / "tile.csv.gz"
+    with gzip.open(path, "wt", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(CSV_COLUMNS)
+        writer.writerows([l, b, count, *[flux] * len(FLUX_COLUMNS)] for l, b, flux, count in cells)
+    rows, columns = settings.shape
+    manifest = {"complete": True, "selection": settings.provenance(),
+                "files": [{"name": path.name, "bins": [0, columns, 0, rows], "sha256": file_sha256(path)}]}
     (directory / "manifest.json").write_text(json.dumps(manifest))
     return directory
+
+
+def whole_sky(brightness):
+    """空全体の1度のビンの ``[(銀経, 銀緯, 光量, 天体数), ...]``。brightness(銀経, 銀緯) は1平方度あたりの明るさ。"""
+    areas = _solid_angle((40, 160))[:, 0].tolist()
+    return [(lon % 360., lat - 19.5, brightness(lon % 360., lat - 19.5) * areas[lat], 1)
+            for lon in np.arange(320.5, 480.).tolist() for lat in range(40)]
 
 
 class EtchingTests(unittest.TestCase):
@@ -171,7 +180,13 @@ class EtchingTests(unittest.TestCase):
     @staticmethod
     def per_solid_angle(builder):
         """セルの光量を、セルが写る空の広さで割ったもの（平らな原板では端ほど空が原板上で広がる）。"""
-        return {key: value / builder._solid_angle_deg2(key[:2], *key[2:]) for key, value in builder.cells.items()}
+        def solid_angle(dir_, index, ix, iy):
+            center, right, below = (builder.transformer.inverse_transform_unit(
+                (ix + dx) * builder.cell, (iy + dy) * builder.cell, dir_, index).to_vector(1.)
+                for dx, dy in ((.5, .5), (1.5, .5), (.5, 1.5)))
+            normal = right.minus(center).cross(below.minus(center))
+            return math.sqrt(normal.dot(normal))
+        return {key: value / solid_angle(*key) for key, value in builder.cells.items()}
 
     @staticmethod
     def largest_step_between_neighbours(cells):
@@ -228,7 +243,7 @@ class EtchingTests(unittest.TestCase):
         builder.add_bin(150., 150.1, 0., .1, 1.)
         builder.add_bin(60., 60.1, 20.5, 20.6, 1.)
         self.assertEqual({}, dict(builder.cells))
-        # 銀緯20度ちょうどの天体だけを集計した幅0のビンは、点として1つのセルに入る。
+        # 幅0のビンは、点として1つのセルに入る。
         builder.add_bin(60., 60.1, 20., 20., 1.)
         self.assertEqual(1, len(builder.cells))
         self.assertAlmostEqual(builder.reference_area, sum(builder.cells.values()))
@@ -241,141 +256,94 @@ class EtchingTests(unittest.TestCase):
                            ("galaxy.etch.flux-gain", "nan"),
                            ("scale", "inf"), ("galaxy.etch.seed", "1.2"),
                            ("galaxy.etch.cell-size-mm", ".01"),
-                           ("galaxy.etch.milky-way.black-percentile", "-1"),
-                           ("galaxy.etch.milky-way.black-percentile", "95"),
-                           ("galaxy.etch.milky-way.anchor-percentile", "101"),
-                           ("galaxy.etch.milky-way.gamma", "0"),
-                           ("galaxy.etch.milky-way.smoothing-mm", "-1"),
-                           ("galaxy.etch.milky-way.smoothing-mm", "100")):
+                           ("galaxy.etch.overlap-deg", "-1"),
+                           ("galaxy.etch.overlap-deg", "21")):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 EtchingSettings.from_properties({key: value})
 
-    def milky_way_builder(self, **settings):
-        # 原板上 ±8 mm の範囲を使うので、空の角度が小さく済む原板とレンズの距離50 mmで調べる。
-        transformer = lens_at_projector()
-        builder = EtchingBuilder(transformer, EtchingSettings(**settings), 69.25)
-        # 銀緯方向(x)に明るさが落ちる帯と、外側の明るい星1つ。
-        for ix in range(-20, 20):
-            for iy in range(-10, 10):
-                x = (ix + .5) * builder.cell
-                flux = .02 + .1 * math.exp(-(x / 1.5) ** 2) + (.4 if (ix, iy) == (-18, 0) else 0.)
-                builder.add_sample(transformer.inverse_transform_unit(x, (iy + .5) * builder.cell, 0, 0), flux)
-        return builder
-
-    def test_milky_way_enhancement_darkens_background_and_keeps_band(self):
-        linear_builder = self.milky_way_builder()
-        linear_holes, linear_plates = linear_builder.build()
-        builder = self.milky_way_builder(milky_way=True)
-        holes, plates = builder.build()
-        column = lambda found: Counter(math.floor(x / linear_builder.cell) for _, _, x, _ in found)
-        linear, enhanced = column(linear_holes), column(holes)
-        outside = [*range(-20, -14), *range(15, 20)]  # 明るい星の列 -18 を含む
-        self.assertGreater(sum(linear[ix] for ix in outside), 0)
-        self.assertEqual(0, sum(enhanced[ix] for ix in outside))
-        self.assertGreaterEqual(enhanced[-1] + enhanced[0], linear[-1] + linear[0])
-        info = builder.milky_way
-        self.assertEqual(5, info["smoothing_window_cells"])
-        self.assertLess(info["black_level"], info["anchor_level"])
-        self.assertGreater(info["dark_cells"], 0)
-        plate = plates[0]
-        self.assertAlmostEqual(linear_plates[0]["requested_area_mm2"], plate["linear_area_mm2"])
-        self.assertLess(plate["requested_area_mm2"], plate["linear_area_mm2"])
-        self.assertIsNone(linear_builder.milky_way)
-
     def test_ohp_prefix_is_same_settings_as_etch_prefix(self):
-        etch = EtchingSettings.from_properties({"galaxy.etch.cell-size-mm": ".4", "galaxy.etch.milky-way": "yes"})
-        ohp = EtchingSettings.from_properties({"galaxy.ohp.cell-size-mm": ".4", "galaxy.ohp.milky-way": "yes"})
+        etch = EtchingSettings.from_properties({"galaxy.etch.cell-size-mm": ".4", "galaxy.etch.overlap-deg": "2"})
+        ohp = EtchingSettings.from_properties({"galaxy.ohp.cell-size-mm": ".4", "galaxy.ohp.overlap-deg": "2"})
         self.assertEqual(etch, ohp)
         with self.assertRaisesRegex(ValueError, "galaxy.ohp.seed"):
             EtchingSettings.from_properties({"galaxy.ohp.seed": "1.2"})
         with self.assertRaisesRegex(ValueError, "どちらか一方"):
             EtchingSettings.from_properties({"galaxy.etch.seed": "1", "galaxy.ohp.seed": "2"})
 
-    def test_milky_way_enhancement_settings_and_uniform_input(self):
-        settings = EtchingSettings.from_properties({"galaxy.etch.milky-way": "yes",
-                                                    "galaxy.etch.milky-way.gamma": "2"})
-        self.assertTrue(settings.milky_way)
-        self.assertEqual(2., settings.milky_way_gamma)
-        self.assertFalse(EtchingSettings.from_properties({}).milky_way)
+    def test_overlap_weights_cross_over_smoothly_and_sum_to_one(self):
+        units = lambda lon, overlap: self.t.units_of_galactic(lon, 3., overlap)
+        # 重なりが0なら、担当の原板だけ。
+        for lon in (320., 359.99, 0., 39.99, 40., 79.99, 80., 119.99):
+            self.assertEqual([(self.t.unit_of_galactic(lon, 3.), 1.)], units(lon, 0.))
+        self.assertEqual([], units(120., 4.))
+        self.assertEqual([], self.t.units_of_galactic(60., 20.1, 4.))
+        for boundary, before, after in ((0., (1, 1), (1, 0)), (40., (1, 0), (0, 0)), (80., (0, 0), (0, 1))):
+            with self.subTest(boundary=boundary):
+                shares = []
+                for offset in np.linspace(-2.5, 2.5, 51):
+                    found = dict(units(boundary + offset, 4.))
+                    self.assertLessEqual(found.keys(), {before, after})
+                    self.assertAlmostEqual(1., sum(found.values()))
+                    shares.append(found.get(after, 0.))
+                # 幅4度なら、境目の両側2度ずつで入れ替わる。境目では半分ずつ。
+                self.assertEqual(([0.] * 5, [1.] * 5), (shares[:5], shares[-5:]))
+                self.assertAlmostEqual(.5, shares[25])
+                self.assertTrue(all(0 <= b - a < .04 for a, b in zip(shares, shares[1:])))
+        # 担当領域全体の両端の銀経120度・320度は、隣の原板がないので広げない。
+        self.assertEqual([((0, 1), 1.)], units(119.9, 4.))
+        self.assertEqual([((1, 1), 1.)], units(320.1, 4.))
+
+    def test_overlap_shares_light_between_two_plates(self):
+        settings = EtchingSettings(cell_mm=.4, flux_gain=.5, overlap_deg=4.)
         builder = EtchingBuilder(self.t, settings, 69.25)
-        builder.add_sample(position(60.01, .01), .2)
-        with self.assertRaises(ValueError):
-            builder.build()
+        plain = EtchingBuilder(self.t, EtchingSettings(cell_mm=.4, flux_gain=.5), 69.25)
+        for lon in np.arange(34., 46., .5):
+            for lat in np.arange(-3., 3., .5):
+                for target in (builder, plain):
+                    target.add_bin(lon, lon + .5, lat, lat + .5, .06)
+        totals = [{unit: sum(v for k, v in found.cells.items() if k[:2] == unit) for unit in ((0, 0), (1, 0))}
+                  for found in (builder, plain)]
+        # 光量の合計は変わらず、両方の原板が境目の向こう側まで写す。
+        self.assertAlmostEqual(sum(totals[1].values()), sum(totals[0].values()))
+        self.assertAlmostEqual(totals[0][0, 0], totals[0][1, 0], places=9)
+        for unit, beyond, inside in (((1, 0), 41.75, 38.), ((0, 0), 38.25, 42.)):
+            edge, limit, start = (self.t.transform_unit(position(lon), *unit).ymm for lon in (40., beyond, inside))
+            holes = [y for dir_, index, x, y in builder.build()[0] if (dir_, index) == unit]
+            past = [y for y in holes if (y - edge) * (limit - edge) > 0]
+            self.assertGreater(len(past), 10)
+            self.assertTrue(all(abs(y - edge) < abs(limit - edge) * 1.2 for y in past))
+            self.assertFalse([y for dir_, index, x, y in plain.build()[0]
+                              if (dir_, index) == unit and (y - edge) * (limit - edge) > 0])
+        # 片方の原板だけを作っても、その原板に写す光は同じ。
+        single = EtchingBuilder(self.t, settings, 69.25, {(1, 0)})
+        for lon in np.arange(34., 46., .5):
+            for lat in np.arange(-3., 3., .5):
+                single.add_bin(lon, lon + .5, lat, lat + .5, .06)
+        self.assertEqual({k: v for k, v in builder.cells.items() if k[:2] == (1, 0)}, dict(single.cells))
 
-    def test_fade_settings(self):
-        self.assertEqual(0., EtchingSettings.from_properties({}).fade_width_deg)
-        self.assertEqual(15., EtchingSettings.from_properties({"galaxy.ohp.fade.width-deg": "15"}).fade_width_deg)
-        self.assertEqual(7.5, EtchingSettings.from_properties({"galaxy.etch.fade.width-deg": "7.5"}).fade_width_deg)
-        with self.assertRaisesRegex(ValueError, "galaxy.ohp.fade.width-deg"):
-            EtchingSettings.from_properties({"galaxy.ohp.fade.width-deg": "-1"})
-
-    def test_fade_gain_reaches_zero_at_both_longitudes_and_rises_smoothly(self):
-        self.assertEqual(0., fade_gain(120., 15.))
-        self.assertEqual(0., fade_gain(320., 15.))
-        self.assertEqual(1., fade_gain(105., 15.))
-        self.assertEqual(1., fade_gain(335., 15.))
-        self.assertEqual(1., fade_gain(0., 15.))
-        self.assertEqual(1., fade_gain(240., 15.))
-        # 両端で同じ形。広いフェードが0度をまたいでも連続する。
-        self.assertAlmostEqual(fade_gain(100., 40.), fade_gain(340., 40.))
-        self.assertAlmostEqual(fade_gain(355., 130.), fade_gain(355. - 360., 130.))
-        gains = [fade_gain(120. - width, 15.) for width in np.linspace(0., 15., 151)]
-        self.assertTrue(all(a < b for a, b in zip(gains, gains[1:])))
-        # 見た目の明るさ（光量の3乗根）がフェードの中央で半分。両端には折れ目がない。
-        self.assertAlmostEqual(.5, fade_gain(112.5, 15.) ** (1 / 3))
-        self.assertLess(gains[1] - gains[0], 1e-5)
-        self.assertLess(gains[-1] - gains[-2], .01)
-
-    def uniform_band_builder(self, lon_start, lon_end, **settings):
-        builder = EtchingBuilder(self.t, EtchingSettings(cell_mm=.4, **settings), 69.25)
-        for lon in np.arange(lon_start, lon_end, .5):
-            for lat in np.arange(-5., 5., .5):
-                builder.add_bin(lon, lon + .5, lat, lat + .5, 1e-3 * (1 + abs(lat)))
+    def faded_edge_builder(self, **settings):
+        """銀経120度へ向けて15度の幅で暗くした、一様な空の N1。"""
+        sky = {name: 1e-3 * _solid_angle((80, 320)) * np.ones((80, 320)) for name in FLUX_COLUMNS}
+        builder = EtchingBuilder(self.t, EtchingSettings(cell_mm=.4, flux_gain=80., **settings), 69.25, {(0, 1)})
+        for sky_bin in finish_light(sky, LightSettings(fade_width_deg=15.)).bins():
+            builder.add_bin(*sky_bin)
         return builder
 
-    def test_fade_leaves_inside_alone_and_closes_the_edge(self):
-        plain = self.uniform_band_builder(80., 120.)._cells_to_place()
-        builder = self.uniform_band_builder(80., 120., fade_width_deg=15.)
-        faded = builder._cells_to_place()
-        self.assertEqual(plain.keys(), faded.keys())
-        for key, area in plain.items():
-            center = self.t.inverse_transform_unit((key[2] + .5) * builder.cell, (key[3] + .5) * builder.cell, *key[:2])
-            lon = center.to_galactic()[0]
-            self.assertAlmostEqual(area * fade_gain(lon, 15.), faded[key])
-            if lon < 105.:
-                self.assertEqual(area, faded[key])
-            if lon > 119.8:
-                self.assertLess(faded[key], area * 1e-6)
-        # 強調前の光量（linear）は変えない。
-        self.assertEqual(sum(plain.values()), sum(builder.cells.values()))
-
-    def test_fade_of_selected_plate_keeps_milky_way_levels(self):
-        settings = dict(milky_way=True, milky_way_smoothing_mm=.4)
-        plain = self.uniform_band_builder(80., 120., **settings)
-        faded = self.uniform_band_builder(80., 120., fade_width_deg=15., **settings)
-        plain._cells_to_place(), faded._cells_to_place()
-        self.assertEqual(plain.milky_way, faded.milky_way)
-
     def test_fade_with_holes_and_gray_output(self):
-        settings = dict(flux_gain=20., fade_width_deg=15.)
-        holes, plates = self.uniform_band_builder(80., 120., **settings).build()
+        edge, inner, other = (self.t.transform_unit(position(lon), 0, 1).ymm for lon in (120., 105., 80.))
+        holes, _ = self.faded_edge_builder().build()
         self.assertGreater(len(holes), 0)
-        edge = self.t.transform_unit(position(120.), 0, 1).ymm
-        inner = self.t.transform_unit(position(105.), 0, 1).ymm
-        near_edge = sum(1 for _, _, _, y in holes if abs(y - edge) < abs(inner - edge) * .1)
-        self.assertEqual(0, near_edge)
+        self.assertEqual(0, sum(1 for _, _, _, y in holes if abs(y - edge) < abs(inner - edge) * .1))
 
-        builder = self.uniform_band_builder(80., 120., render="gray", raster_dpi=300., **settings)
-        images, plates = builder.build_raster()
-        dir_, index, pixels, left, top, width, height = images[0]
-        self.assertEqual((0, 1), (dir_, index))
-        self.assertLess(plates[1]["requested_area_mm2"], plates[1]["linear_area_mm2"])
+        builder = self.faded_edge_builder(render="gray", raster_dpi=300.)
+        images, _ = builder.build_raster()
+        self.assertEqual([(0, 1)], [image[:2] for image in images])
+        _, _, pixels, _, top, _, height = images[0]
         rows = top + (np.arange(pixels.shape[0]) + .5) * height / pixels.shape[0]
         lit = rows[pixels.any(axis=1)]
         # 120度の側（y が小さい側）は開口が途切れ、80度の側は端まで光がある。
         self.assertGreater(lit.min(), edge + .1)
-        self.assertLess(lit.max(), self.t.transform(position(80.)).ymm + 2 * builder.cell)
-        self.assertGreater(lit.max(), self.t.transform(position(80.)).ymm - 2 * builder.cell)
+        self.assertAlmostEqual(other, lit.max(), delta=2 * builder.cell)
 
     def test_render_settings(self):
         self.assertEqual(("holes", 1200.), (self.settings.render, self.settings.raster_dpi))
@@ -420,7 +388,6 @@ class EtchingTests(unittest.TestCase):
         self.assertLessEqual(np.abs(np.diff(inner.astype(int), axis=1)).max(), 1)
         self.assertAlmostEqual(.4, inner.mean() / 255, delta=.05)
         self.assertAlmostEqual(1., plate["open_area_mm2"] / plate["requested_area_mm2"], delta=.005)
-        self.assertAlmostEqual(plate["requested_area_mm2"], plate["linear_area_mm2"])
         self.assertEqual(0., plate["capacity_loss_area_mm2"])
         self.assertAlmostEqual(inner.max() / 255, plate["max_open_fraction"], delta=.01)
 
@@ -473,79 +440,210 @@ class GaiaInputTests(unittest.TestCase):
     def test_missing_cache_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(FileNotFoundError, "--download-gaia"):
-                list(iter_flux_samples(GaiaSettings(Path(directory)), ((0, 60),), 20))
+                load_sky(GaiaSettings(Path(directory)))
 
-    def test_queries_use_flux_and_disjoint_regions_without_sampling(self):
-        queries = build_queries(GaiaSettings(Path("unused")), GalaxyTransformer.LONGITUDE_REGIONS, 20)
-        self.assertEqual(4, len(queries))
+    def test_invalid_settings_fail(self):
+        for values in ({"bright-limit": "21"}, {"faint-limit": "21.5"}, {"reference-magnitude": "22"},
+                       {"sky-bin-deg": ".04"}, {"sky-bin-deg": "2"}, {"sky-bin-deg": ".3"}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                GaiaSettings.from_properties({f"galaxy.gaia.{k}": v for k, v in values.items()}, Path("unused"))
+        self.assertEqual(GaiaSettings(Path("unused/source/gaia")), GaiaSettings.from_properties({}, Path("unused")))
+
+    def test_tiles_cover_every_bin_exactly_once(self):
+        for step in (.05, .1, .125, 1.):
+            with self.subTest(step=step):
+                settings = GaiaSettings(Path("unused"), sky_step=step)
+                covered = np.zeros(settings.shape, int)
+                for i0, i1, j0, j1 in settings.tiles():
+                    covered[j0:j1, i0:i1] += 1
+                self.assertTrue((covered == 1).all())
+                self.assertEqual(64, len(settings.tiles()))
+                edges = [settings.tile_edges(tile) for tile in settings.tiles()]
+                self.assertEqual((320., 330., -20., -10.), edges[0])
+                self.assertEqual((110., 120., 10., 20.), edges[-1])
+                # 0度と360度の境目では、360度以上や負の銀経を照会しない。
+                self.assertIn((350., 360., 0., 10.), edges)
+                self.assertIn((0., 10., 0., 10.), edges)
+
+    def test_queries_use_flux_and_color_without_sampling(self):
+        settings = GaiaSettings(Path("unused"))
+        queries = [build_query(settings, tile) for tile in settings.tiles()]
+        self.assertEqual(64, len(set(queries)))
         for query in queries:
-            self.assertIn("SUM(POWER(10.0, -0.4", query)
+            self.assertIn("SUM(POWER(10.0, -0.4 * (phot_g_mean_mag - 7.5))) AS flux,", query)
             self.assertIn("COUNT(*)", query)
             self.assertNotIn("TOP", query)
-        self.assertIn("l >= 0 AND l < 40", queries[2])
+            self.assertIn("phot_g_mean_mag > 7.5 AND phot_g_mean_mag <= 21", query)
+        self.assertIn("l >= 0 AND l < 10 AND b >= -20 AND b < -10", queries[16])
 
-    def votable(self, status="OK"):
+    def test_color_weights_are_one_at_color_one(self):
+        # Masana et al. (2021) の表1の定数項と一致し、BP−RP = 1 の星の重みが1になる。
+        for name, constant in (("flux_scotopic", .40714), ("flux_v", .15969)):
+            self.assertAlmostEqual(constant, -sum(COLOR_WEIGHTS[name]), places=4)
+            query = build_query(GaiaSettings(Path("unused")), (0, 100, 0, 100))
+            exponent = re.search(r"EXP\((.*?)\)\) AS " + name, query.replace("\n", " ").split("AS flux_color")[1]
+                                 if name == "flux_scotopic" else query.split("AS flux_scotopic")[1].replace("\n", " "))[1]
+            weight = lambda color: math.exp(eval(re.sub(r"POWER\(bp_rp, (\d)\)", rf"({color})**\1", exponent)))
+            self.assertAlmostEqual(1., weight(1.), places=6)
+            # 赤い星ほど、暗い所で働く目には暗い。V帯との差も赤い星で開く。
+            self.assertLess(weight(3.), weight(2.))
+            self.assertLess(weight(2.), 1.)
+        self.assertLess(sum(w * 2 ** i for i, w in enumerate(COLOR_WEIGHTS["flux_scotopic"], 1)),
+                        sum(w * 2 ** i for i, w in enumerate(COLOR_WEIGHTS["flux_v"], 1)))
+
+    @staticmethod
+    def votable(rows, status="OK"):
+        """``[(銀経のビン番号, 銀緯のビン番号, 天体数, 光量, 色の分かる分, 暗所視, V), ...]`` のVOTable。"""
+        names = ("lon_bin", "lat_bin", "source_count", *FLUX_COLUMNS)
         return ('<VOTABLE xmlns="http://www.ivoa.net/xml/VOTable/v1.3"><RESOURCE>'
                 '<INFO name="QUERY_STATUS" value="OK"/><TABLE>'
-                + ''.join(f'<FIELD name="{name}"/>' for name in
-                          ("lon_bin", "lat_bin", "source_count", "relative_flux"))
-                + '<DATA><TABLEDATA><TR><TD>300.0</TD><TD>900.0</TD><TD>16</TD><TD>0.01</TD>'
-                  '</TR></TABLEDATA></DATA></TABLE>'
-                + f'<INFO name="QUERY_STATUS" value="{status}"/></RESOURCE></VOTABLE>')
+                + "".join(f'<FIELD name="{name}"/>' for name in names) + "<DATA><TABLEDATA>"
+                + "".join("<TR>" + "".join(f"<TD>{value}</TD>" for value in row) + "</TR>" for row in rows)
+                + f'</TABLEDATA></DATA></TABLE><INFO name="QUERY_STATUS" value="{status}"/></RESOURCE></VOTABLE>')
+
+    def convert(self, directory, rows, tile, status="OK"):
+        source, target = Path(directory) / "data.xml", Path(directory) / "tile.csv.gz"
+        source.write_text(self.votable(rows, status))
+        return _votable_to_csv(source, target, GaiaSettings(Path(directory)), tile), target
 
     def test_votable_overflow_never_accepted_as_complete(self):
-        with tempfile.TemporaryDirectory() as directory:
-            source, target = Path(directory) / "data.xml", Path(directory) / "data.csv.gz"
-            source.write_text(self.votable("OVERFLOW"))
-            with self.assertRaises(RuntimeError):
-                _votable_to_csv(source, target, GaiaSettings(Path(directory)), (0, 60), 20)
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "OVERFLOW"):
+            self.convert(directory, [("300.0", "200.0", 16, .01, .01, .01, .01)], (700, 800, 200, 300), "OVERFLOW")
+
+    def test_votable_with_bad_bins_is_rejected(self):
+        good = ("300.0", "200.0", 16, .01, .01, .01, .01)
+        for rows, message in (([good, good], "重複"),
+                              ([("300.5", *good[1:])], "整数"),
+                              ([("299.0", *good[1:])], "不正"),  # 区画の外（銀経）
+                              ([(good[0], "300.0", *good[2:])], "不正"),  # 区画の外（銀緯）
+                              ([(*good[:3], 0, *good[4:])], "不正"),
+                              ([(*good[:4], -.01, *good[5:])], "不正")):
+            with (self.subTest(rows=rows), tempfile.TemporaryDirectory() as directory,
+                  self.assertRaisesRegex(ValueError, message)):
+                self.convert(directory, rows, (700, 800, 200, 300))
 
     def test_verified_cache_and_selection_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            source, target = directory / "data.xml", directory / "region-0.csv.gz"
-            source.write_text(self.votable())
             settings = GaiaSettings(directory)
-            self.assertEqual((1, 16), _votable_to_csv(source, target, settings, (0, 60), 20))
-            manifest = {"complete": True, "selection": settings.provenance(((0, 60),), 20),
-                        "files": [{"name": target.name, "sha256": file_sha256(target)}]}
-            (directory / "manifest.json").write_text(json.dumps(manifest))
-            samples = list(iter_flux_samples(settings, ((0, 60),), 20))
-            self.assertEqual(1, len(samples))
-            self.assertAlmostEqual(30.05, samples[0][0].to_galactic()[0])
-            self.assertAlmostEqual(.01, samples[0][1])
-            with self.assertRaises(ValueError):
-                list(iter_flux_samples(GaiaSettings(directory, faint=18), ((0, 60),), 20))
-            target.write_bytes(b"broken")
-            with self.assertRaises(ValueError):
-                list(iter_flux_samples(settings, ((0, 60),), 20))
+            # 銀経30.05度・銀緯0.05度。隣のビンには色の分かる天体がなく、色の付いた合計は空欄やNaNで返る。
+            counts, target = self.convert(directory, [("300.0", "200.0", 16, .01, .008, .006, .007),
+                                                      ("301.0", "200.0", 2, .003, "", "NaN", "")], (700, 800, 200, 300))
+            self.assertEqual((2, 18), counts)
+            tile = {"name": target.name, "bins": [700, 800, 200, 300], "sha256": file_sha256(target)}
+            other = directory / "empty.csv.gz"
+            with gzip.open(other, "wt") as stream:
+                stream.write(",".join(CSV_COLUMNS) + "\n")
+            empty = [{"name": other.name, "bins": bins, "sha256": file_sha256(other)}
+                     for bins in ([0, 700, 0, 400], [800, 1600, 0, 400], [700, 800, 0, 200], [700, 800, 300, 400])]
 
-    def test_cache_bins_restore_edges_including_clipped_latitude(self):
-        regions = GalaxyTransformer.LONGITUDE_REGIONS
-        cases = (
-            # 0.1度：通常のビンと、銀緯20度ちょうどの天体だけを集計した幅0のビン。
-            (.1, [(30.05, .05), (30.05, -19.95), (30.05, 20.)],
-             [(30., 30.1, 0., .1), (30., 30.1, -20., -19.9), (30., 30.1, 20., 20.)]),
-            # 0.12度：ビンの格子が銀緯±20度にそろわず、両端のビンが切り詰められる。
-            (.12, [(30.06, .06), (30.06, -19.96), (30.06, 19.96)],
-             [(30., 30.12, 0., .12), (30., 30.12, -20., -19.92), (30., 30.12, 19.92, 20.)]),
-        )
-        for step, centres, expected in cases:
-            with self.subTest(step=step), tempfile.TemporaryDirectory() as directory:
-                settings = GaiaSettings(Path(directory), sky_step=step)
-                write_cache(directory, {0: [(l, b, .01, 1) for l, b in centres]}, settings)
-                bins = list(iter_flux_bins(settings, regions, 20))
-                self.assertEqual(len(expected), len(bins))
-                for actual, edges in zip(bins, expected):
-                    for value, edge in zip(actual, edges):
-                        self.assertAlmostEqual(edge, value, places=9)
-                    self.assertAlmostEqual(.01, actual[4])
+            def write(files, **changes):
+                (directory / "manifest.json").write_text(json.dumps(
+                    {"complete": True, "selection": settings.provenance(), "files": files, **changes}))
+
+            write([tile, *empty])
+            sky = load_sky(settings)
+            self.assertEqual(set(FLUX_COLUMNS), set(sky))
+            self.assertEqual({(400, 1600)}, {grid.shape for grid in sky.values()})
+            self.assertEqual([.01, .008, .006, .007], [sky[name][200, 700] for name in FLUX_COLUMNS])
+            self.assertEqual([.003, 0., 0., 0.], [sky[name][200, 701] for name in FLUX_COLUMNS])
+            self.assertEqual(2, np.count_nonzero(sky["flux"]))
+            with self.assertRaisesRegex(ValueError, "--download-gaia"):
+                load_sky(GaiaSettings(directory, faint=18))
+            # 区画が足りない・重なっている・取得の途中のデータは使わない。
+            for files, changes, message in (([tile, *empty[1:]], {}, "1回ずつ"),
+                                            ([tile, *empty, empty[0]], {}, "1回ずつ"),
+                                            ([tile, *empty], {"complete": False}, "--download-gaia")):
+                write(files, **changes)
+                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                    load_sky(settings)
+            write([tile, *empty])
+            target.write_bytes(b"broken")
+            with self.assertRaisesRegex(ValueError, "チェックサム"):
+                load_sky(settings)
+
+    def test_cache_outside_its_tile_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = GaiaSettings(Path(directory))
+            for cell in ((130.05, .05, .01, 1), (30.05, 20.05, .01, 1), (30.05, .05, -.01, 1), (30.05, .05, 0., 1)):
+                write_cache(directory, [cell], settings)
+                with self.subTest(cell=cell), self.assertRaises(ValueError):
+                    load_sky(settings)
+
+    def fake_archive(self, queries, too_large):
+        """1度のビンごとに1天体・光量 1 + 銀経 + (銀緯+20)/100 を返すESAの代わり。too_large(幅, 高さ, 下端) なら時間切れ。"""
+        def download(query, target, maxrec):
+            queries.append(query)
+            lon_min, lon_max, lat_min, lat_max = map(int, re.search(
+                r"l >= (\S+) AND l < (\S+) AND b >= (\S+) AND b < (\S+)", query).groups())
+            if too_large(lon_max - lon_min, lat_max - lat_min, (lon_min, lat_min)):
+                raise _TimeLimitExceeded("Gaia TAP ABORTED")
+            rows = [(lon, lat + 20, 1, *[1 + lon + (lat + 20) / 100] * 4)
+                    for lon in range(lon_min, lon_max) for lat in range(lat_min, lat_max)]
+            self.assertLess(len(rows), maxrec)
+            Path(target).write_text(self.votable(rows))
+            return "https://example.invalid/job"
+        return patch.object(gaia_catalog, "_download_votable", download)
+
+    def test_download_splits_tiles_that_time_out_and_reuses_them(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stdout", new_callable=StringIO) as stdout:
+            settings = GaiaSettings(Path(directory) / "new" / "gaia", sky_step=1.)
+            # 銀河中心の近くだけ、5度四方より大きいと時間切れになる。
+            crowded = lambda width, height, corner: width * height > 25 and corner in ((0, 0), (5, 0))
+            queries = []
+            with self.fake_archive(queries, crowded):
+                download_gaia(settings)
+                # 64区画のうち1つが、10×10 → 5×10が2つ → 5×5が4つ に分かれる。
+                self.assertEqual(63 + 1 + 2 + 4, len(queries))
+                self.assertIn("64/64", stdout.getvalue())
+                first = load_sky(settings)
+                np.testing.assert_allclose(first["flux"][:, 40], 1 + np.arange(40) / 100)
+                np.testing.assert_allclose(first["flux_v"][0], 1 + np.arange(320, 480) % 360)
+                # 取得済みなら通信しない。時間切れになった大きさも試し直さない。
+                queries.clear()
+                download_gaia(settings)
+                self.assertEqual([], queries)
+                # 1つ壊れたら、その区画だけ取り直す。
+                files = json.loads((settings.path / "manifest.json").read_text())["files"]
+                self.assertEqual(67, len(files))
+                (settings.path / files[5]["name"]).write_bytes(b"broken")
+                download_gaia(settings)
+                self.assertEqual([files[5]["query"]], queries)
+                np.testing.assert_array_equal(first["flux"], load_sky(settings)["flux"])
+
+    def test_download_gives_up_when_the_smallest_tile_times_out(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stdout", new_callable=StringIO):
+            settings = GaiaSettings(Path(directory), sky_step=1.)
+            queries = []
+            with self.fake_archive(queries, lambda width, height, corner: corner == (320, -20)):
+                with self.assertRaisesRegex(RuntimeError, "ABORTED"):
+                    download_gaia(settings)
+            # 途中までの取得を、完成したキャッシュとして残さない。
+            self.assertFalse((settings.path / "manifest.json").exists())
+            widths = {tuple(map(int, re.search(r"l >= 320 AND l < (\S+) AND b >= -20 AND b < (\S+)", q).groups()))
+                      for q in queries if "l >= 320 AND" in q and "b >= -20 AND" in q}
+            self.assertIn((321, -19), widths)
+
+    def test_request_is_anonymous_and_retries_only_temporary_errors(self):
+        def error(code):
+            return urllib.error.HTTPError("https://example.invalid", code, "error", {}, None)
+        for failures, calls in (([], 1), ([urllib.error.URLError("reset"), error(503)], 3), ([error(400)], 1),
+                                ([error(500)] * 3, 3)):
+            with (self.subTest(failures=failures), patch("time.sleep"),
+                  patch("urllib.request.urlopen", side_effect=[*failures, "response"]) as urlopen):
+                if calls > len(failures):
+                    self.assertEqual("response", _request("https://example.invalid", {"QUERY": "x"}))
+                else:
+                    with self.assertRaises(urllib.error.HTTPError):
+                        _request("https://example.invalid", {"QUERY": "x"})
+                self.assertEqual(calls, urlopen.call_count)
+                self.assertEqual({"User-agent": "python-urllib"}, urlopen.call_args.args[0].headers)
 
 
 class GaiaCommandTests(unittest.TestCase):
     def config_and_input(self, directory):
         directory = Path(directory)
-        write_cache(directory / "gaia", {0: [(60.05, .05, .01, 1)]})
+        write_cache(directory / "gaia", [(60.05, .05, .01, 1)])
         config = directory / "galaxy.properties"
         config.write_text("galaxy.gaia.input=gaia\ncolor.invert=yes\n")
         return config
@@ -590,7 +688,7 @@ class GaiaCommandTests(unittest.TestCase):
 
     def column_config(self, directory, settings):
         directory = Path(directory)
-        write_cache(directory / "gaia", {0: [(60.05, .05, .05, 1)], 3: [(340.05, .05, .05, 1)]})
+        write_cache(directory / "gaia", [(60.05, .05, .05, 1), (340.05, .05, .05, 1)])
         config = directory / "galaxy.properties"
         config.write_text("galaxy.gaia.input=gaia\ncolor.invert=yes\nplate.frame-diameter=22\n"
                           "galaxy.etch.flux-gain=1\n" + settings)
@@ -704,6 +802,9 @@ class GaiaCommandTests(unittest.TestCase):
             ("plate.row=2\n", "plate.row は廃止"),
             ("plate.column=1\n", "plate.column は廃止"),
             ("row.count=2\n", "row.count は廃止"),
+            ("galaxy.etch.milky-way=yes\n", "galaxy.etch.background-subtract"),
+            ("galaxy.etch.milky-way.gamma=1\n", "galaxy.etch.milky-way.gamma は廃止"),
+            ("galaxy.etch.band=red\n", "galaxy.etch.band"),
             ("column.count=2\ncolumn.2.galaxy.etch.flux-gain=2\ncolumn.02.galaxy.etch.flux-gain=3\n", "重複"),
             ("column.count=2\ncolumn.2.galaxy.etch.flux-gain=-1\n", "列2: galaxy.etch.flux-gain"),
             ("column.count=2\ngalaxy.gaia.faint-limit=17\ncolumn.2.galaxy.gaia.faint-limit=16\n",
@@ -766,17 +867,16 @@ class GaiaCommandTests(unittest.TestCase):
 
     def test_selected_plates_keep_position_and_content(self):
         with tempfile.TemporaryDirectory() as directory:
-            settings = "galaxy.etch.milky-way=yes\ngalaxy.etch.render=gray\n"
+            settings = "galaxy.gaia.sky-bin-deg=1\ngalaxy.etch.background-subtract=1\ngalaxy.etch.render=gray\n"
             everything = self.column_config(Path(directory) / "all", settings)
             selected = self.column_config(Path(directory) / "selected", settings + "plate.select = N0, N1\n")
-            # S1 は暗くても黒点・基準点に効くので、S1 を除いて計算すると N0 の画像が変わる。
-            sky = {region: [(start + i * .1, -.95 + j * .1, flux * (1 + (i + j) % 5), 1)
-                            for i in range(40) for j in range(20)]
-                   for region, start, flux in ((0, 58.05, .05), (3, 338.05, .005))}
+            # 暗い S1 の明るさが背景になる。S1 を除いて計算すると、引く量が増えて N0 の画像が変わる。
+            sky = whole_sky(lambda lon, lat: .1 if lon >= 320. else .4 + .02 * lat)
             for config in (everything, selected):
-                write_cache(config.parent / "gaia", sky)
+                write_cache(config.parent / "gaia", sky, GaiaSettings(config.parent / "gaia", sky_step=1.))
             with patch("sys.stdout", new_callable=StringIO) as stdout:
                 self.assertEqual(0, main(["-svg", "-f", str(everything)]))
+                self.assertIn("背景の差し引き: 0.1（7.5等星換算/平方度", stdout.getvalue())
                 stdout.truncate(0)
                 self.assertEqual(0, main(["-svg", "-f", str(selected)]))
             self.assertIn("N0:", stdout.getvalue())
@@ -788,15 +888,17 @@ class GaiaCommandTests(unittest.TestCase):
             self.assertEqual(["N0", "N1"], [e.text for e in roots[1].iter(namespace + "text")])
             frames = [[c.attrib for c in root.iter(namespace + "circle") if c.get("stroke")] for root in roots]
             self.assertEqual([4, 2], [len(f) for f in frames])
-            # 全原板の N0 の画像と、S1 の光を含めて決めた黒点・基準点も含めて同じ。
+            # 全原板で作ったときの N0・N1 の画像と、S1 の光も含めて決めた背景の明るさまで含めて同じ。
             images = [self.svg_images(page) for page in pages]
-            self.assertEqual(1, len(images[1]))
-            self.assertTrue(np.array_equal(images[0][0][1], images[1][0][1]))
+            self.assertEqual([4, 2], [len(found) for found in images])
+            for expected, found in zip(images[0], images[1]):
+                self.assertGreater(found[1].max(), 0)
+                self.assertTrue(np.array_equal(expected[1], found[1]))
 
     def test_per_column_splits_pages_in_select_order(self):
         with tempfile.TemporaryDirectory() as directory:
             config = self.config_and_input(directory)
-            write_cache(Path(directory) / "gaia", {0: [(60.05, .05, .01, 1)], 2: [(20.05, .05, .01, 1)]})
+            write_cache(Path(directory) / "gaia", [(60.05, .05, .01, 1), (20.05, .05, .01, 1)])
             for settings, pages in (("plate.select=N1,N0,S0\nplate.per-column=2\n", [["N1", "N0"], ["S0"]]),
                                     ("plate.select=S0\nplate.per-column=1\n", [["S0"]]),
                                     ("plate.select=N0,S0\n", [["N0", "S0"]])):
@@ -811,6 +913,39 @@ class GaiaCommandTests(unittest.TestCase):
                     self.assertEqual([f"galaxy-{i}.svg" for i in range(len(pages))], [p.name for p in found])
                     self.assertEqual(pages, [[e.text for e in ET.parse(p).getroot().iter("{http://www.w3.org/2000/svg}text")]
                                              for p in found])
+
+    def test_visibility_table_compares_sky_and_plates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.column_config(directory, "galaxy.gaia.sky-bin-deg=1\ngalaxy.etch.background-subtract=1\n"
+                                                   "galaxy.etch.render=gray\nplate.select=N0,N1\n")
+            # 背景10、天の川50、いて座の側90（7.5等の星が1平方度あたり何個分か）。
+            sky = whole_sky(lambda lon, lat: 10. if abs(lat) > 12 else 90. if lon < 20 or lon > 340 else 50.)
+            write_cache(Path(directory) / "gaia", sky, GaiaSettings(Path(directory) / "gaia", sky_step=1.))
+            with patch("sys.stdout", new_callable=StringIO) as stdout:
+                self.assertEqual(0, main(["-svg", "-f", str(config)]))
+            rows = {name: next(line.split() for line in stdout.getvalue().splitlines() if line.endswith("  " + name))
+                    for name in CHECK_REGIONS}
+            # 25.496 − 2.5 log10(50) = 21.25等。背景10を引くので、原板では (90 − 10) / (50 − 10) = 2倍になる。
+            self.assertEqual(["21.25", "1.00", "1.00"], rows["はくちょう座の星の雲"][:3])
+            self.assertEqual(["1.80", "2.00", "-"], rows["いて座の星の雲"][1:4])
+            self.assertEqual("1.00", rows["ケフェウス座"][2])
+            self.assertRegex(rows["ケフェウス座"][3], r"^\d+%$")
+
+    def test_columns_with_the_same_settings_are_computed_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.column_config(directory, "column.count=3\ncolumn.2.galaxy.etch.flux-gain=2\n"
+                                                   "galaxy.etch.render=gray\n")
+            with patch("sys.stdout", new_callable=StringIO) as stdout:
+                self.assertEqual(0, main(["-svg", "-f", str(config)]))
+            self.assertEqual(1, stdout.getvalue().count("設定が同じ列の原板を使います"))
+            self.assertEqual(1, stdout.getvalue().count("光量を読み込んでいます"))
+            images = self.svg_images(Path(directory) / "output" / "galaxy" / "inverted" / "galaxy-0.svg")
+            self.assertEqual(6, len(images))
+            columns = [[pixels for x, pixels in images if left <= x < left + 70] for left in (0, 70, 140)]
+            self.assertEqual([2, 2, 2], [len(column) for column in columns])
+            for first, second, third in zip(*columns):
+                np.testing.assert_array_equal(first, third)
+                self.assertGreater(second.max(), first.max())
 
     def test_default_outputs_svg_and_pdf(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -837,25 +972,36 @@ class BundledConfigTests(unittest.TestCase):
         from gingaforge.config import PROJECT_ROOT, load_properties
         from gingaforge.gaia_etch import (_column_headings, _column_properties, _init_galaxy_transformer,
                                           _init_plate_writer, _plate_order)
+        ohp = LightSettings("scotopic", .3, 1., 15., 5.)
         expected = {
-            "gaia-etch.properties": [("holes", .05)],
-            "gaia-ohp.properties": [("gray", .7)] * 3,
+            "gaia-etch.properties": [("holes", .05, LightSettings("scotopic", .3))],
+            "gaia-ohp.properties": [("gray", .7, ohp)] * 3,
+            "gaia-ohp-test.properties": [("gray", .7, ohp), ("gray", .56, replace(ohp, background_subtract=.5)),
+                                         ("gray", .47, replace(ohp, background_subtract=0.))],
         }
-        orders = {"gaia-etch.properties": [(0, 1), (0, 0)], "gaia-ohp.properties": [(0, 1), (0, 0), (1, 0)]}
+        orders = {"gaia-etch.properties": [(0, 1), (0, 0)]}
         for name, columns in expected.items():
             with self.subTest(name=name):
                 path = PROJECT_ROOT / name
                 props = load_properties(path)
                 found = _column_properties(props)
-                settings = [EtchingSettings.from_properties(column) for _, column in found]
-                self.assertEqual(columns, [(s.render, s.flux_gain) for s in settings])
+                settings = [(EtchingSettings.from_properties(column), LightSettings.from_properties(column))
+                            for _, column in found]
+                self.assertEqual(columns, [(etching.render, etching.flux_gain, light) for etching, light in settings])
+                self.assertEqual({0.}, {etching.overlap_deg for etching, _ in settings})
                 for _, column in found:
-                    GaiaSettings.from_properties(column, path.parent)
+                    self.assertEqual(GaiaSettings(path.parent / "source" / "gaia"),
+                                     GaiaSettings.from_properties(column, path.parent))
                     _init_galaxy_transformer(column)
                 _init_plate_writer(props, path, column_headings=_column_headings([change for change, _ in found]))
-                self.assertEqual(orders[name], _plate_order(props))
-        ohp = EtchingSettings.from_properties(load_properties(PROJECT_ROOT / "gaia-ohp.properties"))
-        self.assertEqual(15., ohp.fade_width_deg)
+                self.assertEqual(orders.get(name, [(0, 1), (0, 0), (1, 0)]), _plate_order(props))
+
+    def test_ohp_test_print_differs_only_in_columns(self):
+        """試し刷りの設定が、列ごとの指定のほかは gaia-ohp.properties と同じ。"""
+        from gingaforge.config import PROJECT_ROOT, load_properties
+        plain, test = ({key: value for key, value in load_properties(PROJECT_ROOT / name).items()
+                        if not key.startswith("column.")} for name in ("gaia-ohp.properties", "gaia-ohp-test.properties"))
+        self.assertEqual(plain, test)
 
 
 if __name__ == "__main__":

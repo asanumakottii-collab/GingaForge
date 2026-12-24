@@ -13,7 +13,7 @@ def main(argv=None):
     )
     parser.add_argument("mode", choices=("gaia-etch", "gaia-ohp"),
                         help="gaia-etch: Gaia DR3光量のSVG・PDF / "
-                             "gaia-ohp: Gaia DR3光量のOHPフィルム印刷用SVG・PDF（天の川強調あり）")
+                             "gaia-ohp: Gaia DR3光量のOHPフィルム印刷用SVG・PDF（背景の差し引き・端のフェードあり）")
     parser.add_argument("options", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     from .gaia_etch import main as generate

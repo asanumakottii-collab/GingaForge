@@ -30,6 +30,8 @@ REGIONS = {"N0": (40., 80.), "N1": (80., 120.),
 # 空でつながる順（銀経120度の側から）。plate.select を省略したときに、用紙の上からこの順に並べる。
 SKY_ORDER = ("N1", "N0", "S0", "S1")
 LATITUDE_LIMIT = 20.
+# 担当領域全体の銀経の範囲（度）。320度から0度を通って120度まで続くので、120度を480度と書く。
+SKY_LONGITUDES = (320., 480.)
 
 
 def lens_distance(image, focus):
@@ -113,6 +115,25 @@ class GalaxyTransformer:
             if start <= longitude < end:
                 return divmod(region, 2)
         return None
+
+    def units_of_galactic(self, longitude, latitude, overlap=0.):
+        """銀経・銀緯（度）を写す原板と光量の重みを ``[((出力位置, 番号), 重み), ...]`` で返す。対象外は空。
+
+        overlap（度）が0でなければ、担当領域の境目の両側 overlap / 2 ずつを、隣り合う2枚の両方に写す。
+        重みは境目をまたいでなめらかに入れ替わり、合計は1なので、ドームで重ねた明るさは変わらない。
+        """
+        unit = self.unit_of_galactic(longitude, latitude)
+        if unit is None:
+            return []
+        start, end = self.LONGITUDE_REGIONS[unit[0] * 2 + unit[1]]
+        longitude = self._normalize_longitude(longitude)
+        for distance, beyond in ((longitude - start, start - 1.), (end - longitude, end + 1.)):
+            neighbour = self.unit_of_galactic(beyond, latitude) if distance < overlap / 2 else None
+            if neighbour is not None:
+                t = .5 + distance / overlap
+                weight = t * t * (3. - 2. * t)
+                return [(unit, weight), (neighbour, 1. - weight)]
+        return [(unit, 1.)]
 
     def transform(self, sp):
         """銀河座標で担当原板を選び、領域外の位置は除外します。"""

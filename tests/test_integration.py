@@ -21,7 +21,7 @@ class IntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             configs = root / 'configs'
-            write_cache(configs / 'cache', {0: [(30.05, .05, .01, 1)]})
+            write_cache(configs / 'cache', [(30.05, .05, .01, 1)])
             config = configs / 'custom.properties'
             config.write_text('galaxy.gaia.input=cache\nplate.frame-diameter=60\ncolor.invert=y\n')
             result = self.run_command('gaia-etch', '--pdf', '-f', str(config), cwd=root)
