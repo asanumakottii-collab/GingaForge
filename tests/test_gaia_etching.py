@@ -18,7 +18,7 @@ from unittest.mock import patch
 from gingaforge import gaia_catalog
 from gingaforge.gaia_catalog import (COLOR_WEIGHTS, CSV_COLUMNS, FLUX_COLUMNS, GaiaSettings, build_query, download_gaia,
                                      file_sha256, load_sky, _request, _TimeLimitExceeded, _votable_to_csv)
-from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings, dither_pixels
+from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings, dither_pixels, soft_limit
 from gingaforge.gaia_etch import GalaxyTransformer, main
 from gingaforge.models import SpherePosition
 from gingaforge.sky_light import CHECK_REGIONS, LightSettings, finish_light, _solid_angle
@@ -37,7 +37,10 @@ def lens_at_projector(horizontal=0., vertical=0., lens=50.):
 
 
 def write_cache(directory, cells, settings=None):
-    """``[(銀経, 銀緯, 光量, 天体数), ...]`` から検証可能なGaiaキャッシュを作る。空全体を1つの区画とし、星の色は BP−RP = 1 とする。"""
+    """``[(銀経, 銀緯, 光量, 天体数), ...]`` から検証可能なGaiaキャッシュを作る。
+
+    空全体を1つの区画とし、どの星も BP−RP = 1 で structure-limit より暗い（どの列も同じ値になる）とする。
+    """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     settings = settings or GaiaSettings(directory)
@@ -388,7 +391,8 @@ class EtchingTests(unittest.TestCase):
         self.assertLessEqual(np.abs(np.diff(inner.astype(int), axis=1)).max(), 1)
         self.assertAlmostEqual(.4, inner.mean() / 255, delta=.05)
         self.assertAlmostEqual(1., plate["open_area_mm2"] / plate["requested_area_mm2"], delta=.005)
-        self.assertEqual(0., plate["capacity_loss_area_mm2"])
+        self.assertAlmostEqual(0., plate["capacity_loss_area_mm2"])
+        self.assertGreaterEqual(plate["capacity_loss_area_mm2"], 0.)
         self.assertAlmostEqual(inner.max() / 255, plate["max_open_fraction"], delta=.01)
 
     def test_dither_raster_of_uniform_sky_keeps_light(self):
@@ -397,6 +401,33 @@ class EtchingTests(unittest.TestCase):
         self.assertEqual({0, 255}, set(np.unique(pixels).tolist()))
         self.assertAlmostEqual(gray_inner.mean() / 255, (inner == 255).mean(), delta=.005)
         self.assertAlmostEqual(1., plate["open_area_mm2"] / plate["requested_area_mm2"], delta=.005)
+
+    def test_soft_limit_keeps_differences_in_bright_clouds(self):
+        need = np.linspace(0., 4., 401)
+        limited = soft_limit(need)
+        # 50%までは必要な開口率のまま。その上は100%を超えず、明るい所ほど必ず大きいので、濃淡が残る。
+        np.testing.assert_array_equal(need[:51], limited[:51])
+        self.assertTrue((np.diff(limited) > 0).all())
+        self.assertTrue((limited <= need).all())
+        self.assertLess(limited[-1], 1.)
+        # 折れ目がない。頭打ちの始まりの前後で、傾きがほとんど変わらない。
+        self.assertAlmostEqual(1., (limited[52] - limited[51]) / .01, delta=.05)
+        # 100%で切り捨てると同じ白になる、必要な開口率 1.0 と 1.5 の差。
+        self.assertAlmostEqual(.816, float(soft_limit(1.)), places=3)
+        self.assertAlmostEqual(.932, float(soft_limit(1.5)), places=3)
+
+    def test_mean_open_fraction_uses_the_printed_brightness(self):
+        """見え方の表の開口率は、画像では頭打ちの後の値、穴では100%で切った値。"""
+        for render, expected in (("gray", soft_limit), ("dither", soft_limit), ("holes", lambda x: min(x, 1.))):
+            for need in (.3, .8, 1.6):
+                with self.subTest(render=render, need=need):
+                    builder = EtchingBuilder(self.t, EtchingSettings(render=render), 69.25)
+                    x, y = (math.floor(value / builder.cell) for value in builder._plate_corner((0, 0), 60.05, .05))
+                    builder.cells.clear()
+                    for ix in range(x - 3, x + 4):
+                        for iy in range(y - 3, y + 4):
+                            builder.cells[0, 0, ix, iy] = need * builder.cell ** 2
+                    self.assertAlmostEqual(float(expected(need)), builder.mean_open_fraction((60., 60.1, 0., .1)))
 
     def test_raster_saturation_is_clipped_and_not_spilled(self):
         builder = EtchingBuilder(self.t, EtchingSettings(cell_mm=.2, render="gray", raster_dpi=600), 69.25)
@@ -427,7 +458,19 @@ class EtchingTests(unittest.TestCase):
         # 暗い所でも、点の数は光量の合計に近い。8ビットに丸めると 0.001 は0になり、点が1つも打たれない。
         for value in (.003, .001):
             faint = dither_pixels(np.full((1000, 100), value))
-            self.assertAlmostEqual(value * faint.size, (faint == 255).sum(), delta=1)
+            self.assertAlmostEqual(value * faint.size, (faint == 255).sum(), delta=4)
+
+    def test_dither_does_not_draw_lines_at_the_edges(self):
+        """画像の始めが暗く、終わりが明るくなると、原板の境目に線が出る。
+
+        1列あたりの過不足は点0.08個分まで。しきい値が一律に0.5なら、どの開口率でも0.1〜0.2個分になる。
+        """
+        for value in (.01, .02, .04, .08):
+            with self.subTest(value=value):
+                rows = round(2 / value)
+                density = (dither_pixels(np.full((2 * rows + 60, 200), value)) == 255).mean(axis=1)
+                self.assertAlmostEqual(value * rows, density[:rows].sum(), delta=.08)
+                self.assertAlmostEqual(value * rows, density[-rows:].sum(), delta=.08)
         # 光のない所（開口率0）へ誤差を配らないので、明るい四角の外に点がなく、四角の中の光も減らない。
         square = np.zeros((50, 60))
         square[10:30, 20:45] = .1
@@ -444,10 +487,15 @@ class GaiaInputTests(unittest.TestCase):
 
     def test_invalid_settings_fail(self):
         for values in ({"bright-limit": "21"}, {"faint-limit": "21.5"}, {"reference-magnitude": "22"},
-                       {"sky-bin-deg": ".04"}, {"sky-bin-deg": "2"}, {"sky-bin-deg": ".3"}):
+                       {"sky-bin-deg": ".04"}, {"sky-bin-deg": "2"}, {"sky-bin-deg": ".3"},
+                       {"structure-limit": "7"}, {"structure-limit": "21.5"}, {"structure-limit": "x"}):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 GaiaSettings.from_properties({f"galaxy.gaia.{k}": v for k, v in values.items()}, Path("unused"))
         self.assertEqual(GaiaSettings(Path("unused/source/gaia")), GaiaSettings.from_properties({}, Path("unused")))
+        # 指定がなければ17等。取得する等級の範囲がそれより狭ければ、範囲の中に収める。
+        for bright, faint, expected in (("7.5", "21", 17.), ("7.5", "15", 15.), ("18", "21", 18.)):
+            self.assertEqual(expected, GaiaSettings.from_properties(
+                {"galaxy.gaia.bright-limit": bright, "galaxy.gaia.faint-limit": faint}, Path("unused")).structure)
 
     def test_tiles_cover_every_bin_exactly_once(self):
         for step in (.05, .1, .125, 1.):
@@ -476,6 +524,14 @@ class GaiaInputTests(unittest.TestCase):
             self.assertIn("phot_g_mean_mag > 7.5 AND phot_g_mean_mag <= 21", query)
         self.assertIn("l >= 0 AND l < 10 AND b >= -20 AND b < -10", queries[16])
 
+    def test_faint_star_light_is_selected_by_magnitude(self):
+        for limit in (17., 15.5):
+            query = build_query(GaiaSettings(Path("unused"), structure=limit), (0, 100, 0, 100))
+            factor = re.search(r"SUM\(POWER\(10\.0, -0\.4 \* \(phot_g_mean_mag - 7\.5\)\) \* (CEILING\(.*\))\) AS flux_faint", query)[1]
+            chosen = lambda magnitude: eval(factor.replace("phot_g_mean_mag", str(magnitude)), {"CEILING": math.ceil})
+            # 限界等級ちょうどの星は含まず、少しでも暗い星は含む。
+            self.assertEqual([0, 0, 1, 1], [chosen(g) for g in (7.51, limit, limit + 1e-6, 21.)])
+
     def test_color_weights_are_one_at_color_one(self):
         # Masana et al. (2021) の表1の定数項と一致し、BP−RP = 1 の星の重みが1になる。
         for name, constant in (("flux_scotopic", .40714), ("flux_v", .15969)):
@@ -493,7 +549,7 @@ class GaiaInputTests(unittest.TestCase):
 
     @staticmethod
     def votable(rows, status="OK"):
-        """``[(銀経のビン番号, 銀緯のビン番号, 天体数, 光量, 色の分かる分, 暗所視, V), ...]`` のVOTable。"""
+        """``[(銀経のビン番号, 銀緯のビン番号, 天体数, 光量, 暗い星の分, 色の分かる分, 暗所視, V), ...]`` のVOTable。"""
         names = ("lon_bin", "lat_bin", "source_count", *FLUX_COLUMNS)
         return ('<VOTABLE xmlns="http://www.ivoa.net/xml/VOTable/v1.3"><RESOURCE>'
                 '<INFO name="QUERY_STATUS" value="OK"/><TABLE>'
@@ -508,10 +564,10 @@ class GaiaInputTests(unittest.TestCase):
 
     def test_votable_overflow_never_accepted_as_complete(self):
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "OVERFLOW"):
-            self.convert(directory, [("300.0", "200.0", 16, .01, .01, .01, .01)], (700, 800, 200, 300), "OVERFLOW")
+            self.convert(directory, [("300.0", "200.0", 16, *[.01] * 5)], (700, 800, 200, 300), "OVERFLOW")
 
     def test_votable_with_bad_bins_is_rejected(self):
-        good = ("300.0", "200.0", 16, .01, .01, .01, .01)
+        good = ("300.0", "200.0", 16, *[.01] * 5)
         for rows, message in (([good, good], "重複"),
                               ([("300.5", *good[1:])], "整数"),
                               ([("299.0", *good[1:])], "不正"),  # 区画の外（銀経）
@@ -527,8 +583,8 @@ class GaiaInputTests(unittest.TestCase):
             directory = Path(directory)
             settings = GaiaSettings(directory)
             # 銀経30.05度・銀緯0.05度。隣のビンには色の分かる天体がなく、色の付いた合計は空欄やNaNで返る。
-            counts, target = self.convert(directory, [("300.0", "200.0", 16, .01, .008, .006, .007),
-                                                      ("301.0", "200.0", 2, .003, "", "NaN", "")], (700, 800, 200, 300))
+            counts, target = self.convert(directory, [("300.0", "200.0", 16, .01, .002, .008, .006, .007),
+                                                      ("301.0", "200.0", 2, .003, "0.0", "", "NaN", "")], (700, 800, 200, 300))
             self.assertEqual((2, 18), counts)
             tile = {"name": target.name, "bins": [700, 800, 200, 300], "sha256": file_sha256(target)}
             other = directory / "empty.csv.gz"
@@ -545,11 +601,12 @@ class GaiaInputTests(unittest.TestCase):
             sky = load_sky(settings)
             self.assertEqual(set(FLUX_COLUMNS), set(sky))
             self.assertEqual({(400, 1600)}, {grid.shape for grid in sky.values()})
-            self.assertEqual([.01, .008, .006, .007], [sky[name][200, 700] for name in FLUX_COLUMNS])
-            self.assertEqual([.003, 0., 0., 0.], [sky[name][200, 701] for name in FLUX_COLUMNS])
+            self.assertEqual([.01, .002, .008, .006, .007], [sky[name][200, 700] for name in FLUX_COLUMNS])
+            self.assertEqual([.003, 0., 0., 0., 0.], [sky[name][200, 701] for name in FLUX_COLUMNS])
             self.assertEqual(2, np.count_nonzero(sky["flux"]))
-            with self.assertRaisesRegex(ValueError, "--download-gaia"):
-                load_sky(GaiaSettings(directory, faint=18))
+            for changed in ({"faint": 18}, {"structure": 16.}):
+                with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "--download-gaia"):
+                    load_sky(GaiaSettings(directory, **changed))
             # 区画が足りない・重なっている・取得の途中のデータは使わない。
             for files, changes, message in (([tile, *empty[1:]], {}, "1回ずつ"),
                                             ([tile, *empty, empty[0]], {}, "1回ずつ"),
@@ -578,7 +635,7 @@ class GaiaInputTests(unittest.TestCase):
                 r"l >= (\S+) AND l < (\S+) AND b >= (\S+) AND b < (\S+)", query).groups())
             if too_large(lon_max - lon_min, lat_max - lat_min, (lon_min, lat_min)):
                 raise _TimeLimitExceeded("Gaia TAP ABORTED")
-            rows = [(lon, lat + 20, 1, *[1 + lon + (lat + 20) / 100] * 4)
+            rows = [(lon, lat + 20, 1, *[1 + lon + (lat + 20) / 100] * len(FLUX_COLUMNS))
                     for lon in range(lon_min, lon_max) for lat in range(lat_min, lat_max)]
             self.assertLess(len(rows), maxrec)
             Path(target).write_text(self.votable(rows))
@@ -870,8 +927,9 @@ class GaiaCommandTests(unittest.TestCase):
             settings = "galaxy.gaia.sky-bin-deg=1\ngalaxy.etch.background-subtract=1\ngalaxy.etch.render=gray\n"
             everything = self.column_config(Path(directory) / "all", settings)
             selected = self.column_config(Path(directory) / "selected", settings + "plate.select = N0, N1\n")
-            # 暗い S1 の明るさが背景になる。S1 を除いて計算すると、引く量が増えて N0 の画像が変わる。
-            sky = whole_sky(lambda lon, lat: .1 if lon >= 320. else .4 + .02 * lat)
+            # S1 と S0 の暗い所（小さな星雲のほか）が背景になる。S1・S0 を除いて計算すると、引く量が増えて N0 の画像が変わる。
+            sky = whole_sky(lambda lon, lat: .5 if 335. < lon < 340. and abs(lat) < 3. else
+                            .1 if lon >= 320. or lon < 32. else .4 + .02 * lat)
             for config in (everything, selected):
                 write_cache(config.parent / "gaia", sky, GaiaSettings(config.parent / "gaia", sky_step=1.))
             with patch("sys.stdout", new_callable=StringIO) as stdout:
@@ -919,7 +977,7 @@ class GaiaCommandTests(unittest.TestCase):
             config = self.column_config(directory, "galaxy.gaia.sky-bin-deg=1\ngalaxy.etch.background-subtract=1\n"
                                                    "galaxy.etch.render=gray\nplate.select=N0,N1\n")
             # 背景10、天の川50、いて座の側90（7.5等の星が1平方度あたり何個分か）。
-            sky = whole_sky(lambda lon, lat: 10. if abs(lat) > 12 else 90. if lon < 20 or lon > 340 else 50.)
+            sky = whole_sky(lambda lon, lat: 10. if abs(lat) > 9 else 90. if lon < 20 or lon > 340 else 50.)
             write_cache(Path(directory) / "gaia", sky, GaiaSettings(Path(directory) / "gaia", sky_step=1.))
             with patch("sys.stdout", new_callable=StringIO) as stdout:
                 self.assertEqual(0, main(["-svg", "-f", str(config)]))
@@ -972,12 +1030,13 @@ class BundledConfigTests(unittest.TestCase):
         from gingaforge.config import PROJECT_ROOT, load_properties
         from gingaforge.gaia_etch import (_column_headings, _column_properties, _init_galaxy_transformer,
                                           _init_plate_writer, _plate_order)
-        ohp = LightSettings("scotopic", .3, 1., 15., 5.)
+        ohp = LightSettings("v", 0., 1., 15., 5., 4.)
         expected = {
             "gaia-etch.properties": [("holes", .05, LightSettings("scotopic", .3))],
             "gaia-ohp.properties": [("gray", .7, ohp)] * 3,
-            "gaia-ohp-test.properties": [("gray", .7, ohp), ("gray", .56, replace(ohp, background_subtract=.5)),
-                                         ("gray", .47, replace(ohp, background_subtract=0.))],
+            # どの列も背景を引く。ドームに一様な光は足さないので、天の川の外側が明るくなる版は入れない。
+            "gaia-ohp-test.properties": [("gray", .7, ohp), ("gray", .7, replace(ohp, structure_scale_deg=40.)),
+                                         ("dither", .7, ohp)],
         }
         orders = {"gaia-etch.properties": [(0, 1), (0, 0)]}
         for name, columns in expected.items():

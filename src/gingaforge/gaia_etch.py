@@ -155,8 +155,10 @@ def _build_column(gaia, light_settings, light, etching, transformer, frame_radiu
     print(f"原板とレンズの距離（出力上）: {min(lens):.4f}〜{max(lens):.4f} mm")
     if light.black_level:
         print(f"背景の差し引き: {light.black_level:.3g}（{gaia.reference:g}等星換算/平方度、約"
-              f"{surface_magnitude(light.black_level, gaia.reference, light_settings.band):.1f}等/平方秒角）を引き、"
-              f"空の{(light.plate == 0).mean():.0%}を遮光します。", flush=True)
+              f"{surface_magnitude(light.black_level, gaia.reference, light_settings.band):.1f}等/平方秒角）を引きます。")
+    if light_settings.structure_scale_deg:
+        print(f"細かい構造: {light_settings.structure_scale_deg:g}度より細かい明暗を、G={gaia.structure:g}より暗い星の光から取ります。",
+              flush=True)
     builder = EtchingBuilder(transformer, etching, frame_radius, plates)
     for sky_bin in light.bins():
         builder.add_bin(*sky_bin)
@@ -179,12 +181,15 @@ def _build_column(gaia, light_settings, light, etching, transformer, frame_radiu
     for item in plates:
         requested = item["requested_area_mm2"]
         loss = item["capacity_loss_area_mm2"] / requested if requested else 0.
+        # 画像では、開口率50%を超えると少しずつ頭打ちにするので、つぶれるほど明るくなったときだけ注意を出す。
         if etching.render == "holes":
             print(f"{item['plate']}: {item['holes']:,}穴、容量不足の光量 {loss:.2%}")
+            crushed = loss > .01
         else:
             print(f"{item['plate']}: 最大開口率 {item['max_open_fraction']:.0%}、"
-                  f"開口面積 {item['open_area_mm2']:.2f} mm²、容量不足の光量 {loss:.2%}")
-        if loss > .01:
+                  f"開口面積 {item['open_area_mm2']:.2f} mm²、頭打ちで減った光量 {loss:.2%}")
+            crushed = item["max_open_fraction"] > .99
+        if crushed:
             print("  注意: 濃淡が飽和しています。flux-gain（galaxy.etch.* / galaxy.ohp.*）を下げるか、加工条件・集計セルを見直してください。")
     _print_visibility(light, builder, gaia, light_settings.band)
     return holes, builder.radius, images

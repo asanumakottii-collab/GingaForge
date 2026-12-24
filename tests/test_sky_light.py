@@ -7,7 +7,8 @@ from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings
 from gingaforge.galaxy_geometry import LATITUDE_LIMIT, SKY_LONGITUDES, GalaxyTransformer
 from gingaforge.models import SpherePosition
 from gingaforge.sky_light import (CHECK_REGIONS, DIFFUSE_SIGMA_DEG, LightSettings, _blur, _solid_angle, fade_gain,
-                                  finish_light, mean_brightness, star_light, subtract_background, surface_magnitude)
+                                  finish_light, mean_brightness, replace_structure, star_light, subtract_background,
+                                  surface_magnitude)
 
 # 1度のビンの地図。行は銀緯-20度から、列は銀経320度から。
 SHAPE = (40, 160)
@@ -16,8 +17,8 @@ LONGITUDES = np.arange(320.5, 480.)
 
 
 def gaia_map(flux, **columns):
-    """光量の地図。指定のない列は、BP−RP = 1 の星だけの空（どの明るさでも同じ値）とみなす。"""
-    return {name: columns.get(name, flux) for name in ("flux", "flux_color", "flux_scotopic", "flux_v")}
+    """光量の地図。指定のない列は、BP−RP = 1 の暗い星だけの空（どの列も同じ値）とみなす。"""
+    return {name: columns.get(name, flux) for name in ("flux", "flux_faint", "flux_color", "flux_scotopic", "flux_v")}
 
 
 def map_of(brightness):
@@ -29,14 +30,14 @@ class SettingsTests(unittest.TestCase):
     def test_both_prefixes_and_defaults(self):
         self.assertEqual(LightSettings("scotopic", 0., 0., 0., 0.), LightSettings.from_properties({}))
         values = {"band": "V", "diffuse-fraction": ".3", "background-subtract": "1.3",
-                  "fade.width-deg": "15", "fade.latitude-width-deg": "5"}
+                  "fade.width-deg": "15", "fade.latitude-width-deg": "5", "structure-scale-deg": "4"}
         for prefix in ("galaxy.etch", "galaxy.ohp"):
-            self.assertEqual(LightSettings("v", .3, 1.3, 15., 5.), LightSettings.from_properties(
+            self.assertEqual(LightSettings("v", .3, 1.3, 15., 5., 4.), LightSettings.from_properties(
                 {f"{prefix}.{key}": value for key, value in values.items()}))
 
     def test_invalid_settings_fail(self):
         for key, value in (("band", "photopic"), ("diffuse-fraction", "-.1"), ("background-subtract", "nan"),
-                           ("fade.width-deg", "-1"), ("fade.latitude-width-deg", "x")):
+                           ("fade.width-deg", "-1"), ("fade.latitude-width-deg", "x"), ("structure-scale-deg", "-4")):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"galaxy.ohp.{key}"):
                 LightSettings.from_properties({f"galaxy.ohp.{key}": value})
         with self.assertRaisesRegex(ValueError, "どちらか一方"):
@@ -84,31 +85,40 @@ class DiffuseLightTests(unittest.TestCase):
 
 class BackgroundTests(unittest.TestCase):
     def setUp(self):
-        # 外側2、天の川の淡い所10、明るい所30。境目から離れた所では、ぼかしても明るさは変わらない。
+        # 外側2（空の60%）、天の川の淡い所10、明るい所30（空の16%）。境目から離れた所では、ぼかしても明るさは変わらない。
+        # 背景とみなす明るさ（暗い方から40%）は外側に、明るさを保つ基準（明るい方から8%）は明るい所に入る。
         self.sky = np.full(SHAPE, 2.)
-        self.sky[10:30] = 10.
-        self.sky[10:30, 60:100] = 30.
+        self.sky[12:28] = 10.
+        self.sky[12:28, 48:112] = 30.
 
-    def test_outside_is_black_and_differences_are_kept(self):
+    def test_outside_is_black_and_bright_clouds_keep_their_brightness(self):
         plate, black = subtract_background(self.sky, 1.)
         self.assertAlmostEqual(2., black)
         np.testing.assert_allclose(0., plate[:6], atol=1e-6)
-        self.assertAlmostEqual(8., plate[20, 20], places=6)
-        self.assertAlmostEqual(20., plate[20, 80] - plate[20, 20], places=6)
-        # 明るい所を持ち上げない。
-        self.assertTrue((plate <= self.sky).all())
+        self.assertAlmostEqual(30., plate[20, 80], places=4)
+        # 間の明るさは、背景を引いてから空全体に同じ倍率（30 / 28）を掛けたもの。
+        self.assertAlmostEqual(8. * 30 / 28, plate[20, 20], places=4)
 
     def test_amount_scales_the_black_level(self):
-        self.assertAlmostEqual(3., subtract_background(self.sky, 1.5)[1])
-        self.assertAlmostEqual(7., subtract_background(self.sky, 1.5)[0][20, 20], places=6)
+        plate, black = subtract_background(self.sky, 1.5)
+        self.assertAlmostEqual(3., black)
+        self.assertAlmostEqual(7. * 30 / 27, plate[20, 20], places=4)
+        self.assertAlmostEqual(30., plate[20, 80], places=4)
         plate, black = subtract_background(self.sky, 0.)
         self.assertEqual(0., black)
         np.testing.assert_array_equal(self.sky, plate)
 
+    def test_too_much_subtraction_is_an_error(self):
+        # 背景（2）の15倍は、明るい所の明るさ以上。何も残らないので、黙って真っ黒な原板を作らない。
+        with self.assertRaisesRegex(ValueError, "background-subtract"):
+            subtract_background(self.sky, 15.)
+        with self.assertRaisesRegex(ValueError, "background-subtract"):
+            subtract_background(np.full(SHAPE, 2.), 1.)
+
     def test_fine_structure_is_kept_and_faint_stars_outside_are_removed(self):
         # 0.1度のビン。帯の中の細い暗黒帯は、周りと同じ倍率になるので、つぶれも消えもしない。
         sky = np.full((400, 1600), 2.)
-        sky[100:300] = 10.
+        sky[120:280] = 10.
         sky[199:201, 700:900] = 5.
         sky[20, 800] = 4.  # 外側の、少し明るいビン1つ
         plate, black = subtract_background(sky, 1.02)
@@ -120,10 +130,68 @@ class BackgroundTests(unittest.TestCase):
     def test_black_level_is_common_to_the_whole_sky(self):
         # 暗い側の原板があっても、倍率は空の明るさだけで決まる。原板ごとの自動露出はしない。
         sky = self.sky.copy()
-        sky[10:30, 120:] = 5.
+        sky[12:28, 120:] = 5.
         plate, _ = subtract_background(sky, 1.)
-        self.assertAlmostEqual(3., plate[20, 140], places=6)
-        self.assertAlmostEqual(28., plate[20, 80], places=6)
+        self.assertAlmostEqual(3. * 30 / 28, plate[20, 140], places=4)
+        self.assertAlmostEqual(30., plate[20, 80], places=4)
+
+
+class StructureTests(unittest.TestCase):
+    """0.25度のビンの空。明るさの配分は全部の星の光、細かい明暗は暗い星だけの光から取る。"""
+    LANE, GRAIN = (np.s_[78:82, 280:360], (100, 400))
+
+    def setUp(self):
+        shape = (160, 640)
+        latitude = np.linspace(-19.875, 19.875, 160)[:, None]
+        longitude = np.linspace(-1., 1., 640)
+        # 帯。全部の星の光は銀経の大きい側ほど明るく、暗い星だけの光は逆に、小さい側ほど明るい。
+        band = np.exp(-(latitude / 8.) ** 2)
+        self.stars = 20. * band * (1.5 + longitude)
+        self.faint = .5 + 4. * band * (1.5 - longitude)
+        self.stars[self.GRAIN] += 200.  # 粒に見える、明るい星1つ
+        self.faint[self.LANE] = .5  # 暗い星だけに写る、幅1度の暗黒帯
+        self.assertEqual(shape, self.stars.shape)
+
+    def test_fine_structure_comes_from_faint_stars(self):
+        plate = replace_structure(self.stars, self.faint, 4.)
+        # 粒は残らず、暗黒帯の芯は黒くなる。
+        self.assertGreater(self.stars[self.GRAIN] / self.stars[100, 403], 5.)
+        self.assertAlmostEqual(1., plate[self.GRAIN] / plate[100, 403], delta=.02)
+        self.assertGreater(self.stars[self.LANE].min(), 15.)
+        self.assertEqual(0., plate[self.LANE].max())
+        self.assertGreater(plate[76, 320], 15.)
+
+    def test_broad_brightness_comes_from_all_stars(self):
+        plate = replace_structure(self.stars, self.faint, 4.)
+        # 4度でならした明るさは、粒と暗黒帯から離れた所で、元の全部の星の光とほぼ同じ。暗い星の側の傾きは残らない。
+        broad, expected = _blur(plate, 4.), _blur(self.stars, 4.)
+        for column in (100, 200, 500, 560):
+            with self.subTest(column=column):
+                self.assertAlmostEqual(1., broad[80, column] / expected[80, column], delta=.05)
+        self.assertGreater(plate[80, 560], 2 * plate[80, 100])
+        # 幅を空全体より広くすると、明るさの配分も暗い星だけの光になる。
+        only_faint = replace_structure(self.stars, self.faint, 1e4)
+        np.testing.assert_allclose(only_faint / only_faint[80, 100], (self.faint - .5) / (self.faint[80, 100] - .5),
+                                   atol=2e-3)
+
+    def test_setting_is_applied_after_subtraction_and_before_the_fade(self):
+        area = _solid_angle(self.stars.shape)
+        gaia = gaia_map(self.stars * area, flux_faint=self.faint * area)
+        plain = finish_light(gaia, LightSettings("g", background_subtract=1.))
+        light = finish_light(gaia, LightSettings("g", background_subtract=1., structure_scale_deg=4.))
+        np.testing.assert_allclose(replace_structure(plain.plate, self.faint, 4.), light.plate, atol=1e-9)
+        self.assertEqual(plain.black_level, light.black_level)
+        np.testing.assert_array_equal(plain.sky, light.sky)
+        faded = finish_light(gaia, LightSettings("g", background_subtract=1., structure_scale_deg=4.,
+                                                 fade_width_deg=15., fade_latitude_width_deg=5.))
+        np.testing.assert_allclose(light.plate[20:-20, 60:-60], faded.plate[20:-20, 60:-60])
+        self.assertLess(faded.plate[:, 0].max(), 1e-3)
+
+    def test_sky_without_faint_stars_is_an_error(self):
+        # structure-limit が faint-limit と同じなら、暗い星の光は0になる。
+        for faint in (0., 3.):
+            with self.subTest(faint=faint), self.assertRaisesRegex(ValueError, "structure-limit"):
+                replace_structure(self.stars, np.full(self.stars.shape, faint), 4.)
 
 
 class FadeTests(unittest.TestCase):

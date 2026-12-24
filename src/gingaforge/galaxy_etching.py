@@ -47,6 +47,15 @@ def _bilinear(grid, rows, cols):
             + dr * ((1 - dc) * padded[np.ix_(r0 + 1, c0)] + dc * padded[np.ix_(r0 + 1, c0 + 1)]))
 
 
+def soft_limit(fraction):
+    """必要な開口率を100%までに収める。50%まではそのまま、その上は傾きをそろえて100%へなめらかに近づける。
+
+    100%で切り捨てると、いて座などの明るい所が一様な白になって濃淡が消えるため。
+    """
+    fraction = np.asarray(fraction, float)
+    return np.where(fraction > .5, 1. - .5 * np.exp(1. - 2. * fraction), fraction)
+
+
 def gray_pixels(fraction):
     """開口率（0〜1）を8ビットの階調にする。255が光を通す。"""
     return np.rint(255 * np.clip(fraction, 0, 1)).astype(np.uint8)
@@ -59,8 +68,14 @@ def dither_pixels(fraction):
     誤差は開口率が0でない画素だけへ配る（重みはその画素の分で割り直す）。背景を引いて黒くした所や枠の外など光のない所に
     点を打たず、光のある所の誤差は画像の端でも捨てない。打たれずに残るのは、最後の行の誤差だけ。
     8ビットに丸めてから拡散すると暗い部分の階調が粗くなるため、浮動小数点のまま扱う。
+
+    点を打つしきい値は、暗い所ほど0.5より下げ、明るい所ほど上げる。一律に0.5とすると、暗い所では点を打つまでに
+    1画素あたり平均で点0.2個分ほどの誤差がたまる。そのため画像の始めの数行〜数十行が空になり、たまった分が
+    最後の数行に集まって、原板の境目に暗い線と明るい線が並ぶ。下げる量は、たまる誤差の平均がほぼ0になるように決めた。
     """
     height, width = fraction.shape
+    darkness = 1. - 2. * fraction
+    thresholds = .5 - .38 * darkness * np.abs(darkness)
     pixels = np.zeros((height, width), np.uint8)
     lit = (fraction > 0).tolist()
     following = fraction[0].tolist()
@@ -72,11 +87,11 @@ def dither_pixels(fraction):
             following, below = [0.] * width, [False] * width
         if not any(here):
             continue
-        dots = [0] * width
+        dots, threshold = [0] * width, thresholds[row].tolist()
         step = 1 if row % 2 == 0 else -1
         for x in (range(width) if step == 1 else range(width - 1, -1, -1)):
             value = current[x]
-            if value >= .5:
+            if value >= threshold[x]:
                 dots[x] = 255
                 value -= 1.
             if not value:
@@ -231,20 +246,20 @@ class EtchingBuilder:
     def mean_open_fraction(self, region):
         """範囲 ``(銀経の下端, 上端, 銀緯の下端, 上端)``（度）の平均の開口率。作らない原板にかかる範囲ならNone。
 
-        0.1度おきの点を担当する原板で、その点を含むセルの開口率（1を超える分は1）を平均する。
+        0.1度おきの点を担当する原板で、その点を含むセルの開口率（頭打ちの後の値）を平均する。
         """
         lon_min, lon_max, lat_min, lat_max = region
-        total = count = 0.
+        fractions = []
         for lon in np.arange(lon_min + .05, lon_max, .1).tolist():
             for lat in np.arange(lat_min + .05, lat_max, .1).tolist():
                 unit = self.transformer.unit_of_galactic(lon, lat)
                 if unit not in self.units:
                     return None
                 x, y = self._plate_corner(unit, lon, lat)
-                area = self.cells.get((*unit, math.floor(x / self.cell), math.floor(y / self.cell)), 0.)
-                total += min(area / self.cell ** 2, 1.)
-                count += 1
-        return total / count
+                fractions.append(self.cells.get((*unit, math.floor(x / self.cell), math.floor(y / self.cell)), 0.)
+                                 / self.cell ** 2)
+        limited = np.minimum(fractions, 1.) if self.settings.render == "holes" else soft_limit(fractions)
+        return float(limited.mean())
 
     def _candidates(self, unit, ix, iy):
         n = self.sites_per_side
@@ -298,7 +313,7 @@ class EtchingBuilder:
 
         画像は ``(dir, index, pixels, left, top, width, height)`` で、pixels は raster-dpi の uint8（255が光を通す）、
         left・top は原板中心から画像の左上まで、width・height は画像の大きさ（mm）。
-        開口率はセルの必要面積をセル面積で割った値で、1を超える分は容量不足とする。
+        開口率はセルの必要面積をセル面積で割り、``soft_limit`` で100%までに収めた値。収めて減った分を容量不足とする。
         画素の値は、セル中心の開口率を画素中心で双線形補間する。補間の山はセル1個分の面積を持つため、
         画像をセルの範囲から半セル広げて置けば、開口面積の合計は補間の前後で変わらない。
         """
@@ -318,7 +333,8 @@ class EtchingBuilder:
             area = np.array([self.cells[key] for key in keys])
             x0, y0 = ix.min(), iy.min()
             grid = np.zeros((iy.max() - y0 + 1, ix.max() - x0 + 1))
-            grid[iy - y0, ix - x0] = np.minimum(area / cell_area, 1.)
+            limited = soft_limit(area / cell_area)
+            grid[iy - y0, ix - x0] = limited
             left, top = (x0 - .5) * self.cell, (y0 - .5) * self.cell
             nx = math.ceil((grid.shape[1] + 1) * self.cell / pixel)
             ny = math.ceil((grid.shape[0] + 1) * self.cell / pixel)
@@ -331,5 +347,5 @@ class EtchingBuilder:
             item.update(max_open_fraction=float(grid.max()),
                         open_area_mm2=float(pixels.sum(dtype=np.int64)) / 255 * pixel ** 2,
                         requested_area_mm2=float(area.sum()),
-                        capacity_loss_area_mm2=float(np.maximum(area - cell_area, 0.).sum()))
+                        capacity_loss_area_mm2=float(np.maximum(area - limited * cell_area, 0.).sum()))
         return images, plates

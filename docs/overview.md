@@ -10,7 +10,7 @@ GingaForgeの全体像をまとめます。インストールと基本の使い�
 ```mermaid
 flowchart TD
     A["Gaia Archive<br/>（--download-gaia のときだけ通信）"] --> B["source/gaia/<br/>0.1度ごとの光量のキャッシュ"]
-    B --> C["空の光の仕上げ<br/>（目で見た明るさ・拡散光・背景の差し引き・端のフェード）"]
+    B --> C["空の光の仕上げ<br/>（明るさの測り方・拡散光・背景の差し引き・細かい構造・端のフェード）"]
     C --> D["原板セルへの集計<br/>（平らな原板へ投影して分配）"]
     D --> E{"render"}
     E -->|holes| F["円形の穴を配置"]
@@ -23,7 +23,7 @@ flowchart TD
 |---|---|---|
 | 取得 | Gaia DR3の全天体を0.1度ごとのビンに集計して保存する | `gaia_catalog.download_gaia` |
 | 読み込み | キャッシュの条件とチェックサムを確かめ、空全体の光量の地図にする | `gaia_catalog.load_sky` |
-| 光の仕上げ | 暗い所で働く目の明るさに直し、拡散光を足し、背景を引き、端を暗くする | `sky_light.finish_light` |
+| 光の仕上げ | V帯などの明るさに直し、拡散光を足し、背景を引き、細かい明暗を暗い星の光から取り、端を暗くする | `sky_light.finish_light` |
 | 集計 | 空のビンの光量を、原板上のセルごとの必要な開口面積にする | `EtchingBuilder.add_bin` |
 | 描画 | 開口面積を穴または画像にする | `EtchingBuilder.build` / `build_raster` |
 | 書き出し | 用紙に配置してSVG・PDFにする | `plate_writer` |
@@ -38,7 +38,8 @@ flowchart TD
 | 原板 | 投影機に入れる1枚分の円形の版。N0・N1・S0・S1の4枚で担当領域を覆う |
 | 集計ビン | Gaiaの光量を合計する空の範囲（同梱設定は銀経・銀緯0.1度） |
 | 区画 | `--download-gaia` が1回の照会で取得する空の範囲（10度四方） |
-| 拡散光 | 星の光が塵で散乱された淡い光。Gaiaのカタログに写らないため、推定して足す |
+| 拡散光 | 星の光が塵で散乱された淡い光。Gaiaのカタログに写らないため、足すときは推定値を使う |
+| 細かい構造 | 暗黒帯の筋や渦など、数度より細かい明暗。`gaia-ohp` では17等より暗い星だけの光から取る |
 | セル | 原板上で光量をまとめる正方形の区画（`cell-size-mm`） |
 | 開口面積 | 光を通す面積。投影の明るさはこの面積に比例するものとして扱う |
 | 開口率 | セルの必要な開口面積 ÷ セルの面積 |
@@ -52,7 +53,7 @@ flowchart TD
 | `gaia-ohp` | OHPフィルム印刷 | `gaia-ohp.properties` | `output/gaia-ohp/inverted/gaia-ohp.pdf`・`gaia-ohp-*.svg` |
 
 `gingaforge gaia-ohp` は `gingaforge gaia-etch -f gaia-ohp.properties` と同じです。
-背景の差し引き方を1枚の試し刷りで比べるときは、`gingaforge gaia-ohp -f gaia-ohp-test.properties` を使います（[ドームでの合わせ方](gaia.md#ドームでの合わせ方)）。
+描き方や明るさの配分の違いを1枚の試し刷りで比べるときは、`gingaforge gaia-ohp -f gaia-ohp-test.properties` を使います（[ドームでの合わせ方](gaia.md#ドームでの合わせ方)）。
 `gingaforge` コマンドは `python -m gingaforge` でも実行できます。
 
 同梱の設定の主な違いは次のとおりです。
@@ -62,7 +63,10 @@ flowchart TD
 | 描き方 `render` | holes（円形の穴） | gray（階調） |
 | 集計セル `cell-size-mm` | 0.4 mm | 0.056 mm |
 | 光量倍率 `flux-gain` | 0.05 | 0.7 |
+| 明るさの測り方 `band` | scotopic（暗所視） | v（V帯） |
+| 拡散光 `diffuse-fraction` | 0.3 | 0（足さない） |
 | 背景を引く量 `background-subtract` | 0（引かない） | 1（天の川の外側が黒） |
+| 細かい構造 `structure-scale-deg` | 0（全部の星の光のまま） | 4度 |
 | 端のフェード `fade.*` | なし | 銀経15度・銀緯5度 |
 | 原板の距離 `plate-distance` | 50 mm | 400 mm |
 | レンズの焦点距離 `focal-length` | 19 mm | 30 mm |
@@ -186,7 +190,7 @@ generate("gaia-ohp.properties", formats=("svg", "pdf-mirrored"))
 pyproject.toml             パッケージ定義（gingaforge コマンド）
 gaia-etch.properties       金属エッチング用の設定
 gaia-ohp.properties        OHPフィルム印刷用の設定
-gaia-ohp-test.properties   背景の差し引き方を比べる、OHPの試し刷り用の設定
+gaia-ohp-test.properties   見え方の違いを比べる、OHPの試し刷り用の設定
 src/gingaforge/            ライブラリ本体
 source/gaia/               Gaiaのキャッシュ（gitの対象外）
 output/                    生成物
@@ -199,9 +203,9 @@ docs/                      ドキュメント
 | `cli.py` | 共通コマンド `gingaforge` | `main` |
 | `gaia_etch.py` | 設定の検査、原板の選択、列の展開、生成全体の進行、見え方の確認の表 | `generate`、`main` |
 | `gaia_catalog.py` | Gaia DR3の光量の取得、キャッシュの検証・読み込み | `GaiaSettings`、`download_gaia`、`load_sky` |
-| `sky_light.py` | 空の光の仕上げ（目で見た明るさ、拡散光、背景の差し引き、端のフェード） | `LightSettings`、`finish_light`、`CHECK_REGIONS` |
+| `sky_light.py` | 空の光の仕上げ（明るさの測り方、拡散光、背景の差し引き、細かい構造、端のフェード） | `LightSettings`、`finish_light`、`CHECK_REGIONS` |
 | `galaxy_geometry.py` | 担当領域、原板の重なり、レンズの公式、投影・逆投影 | `REGIONS`、`GalaxyTransformer` |
-| `galaxy_etching.py` | セルへの集計、穴の配置、画像の作成 | `EtchingSettings`、`EtchingBuilder`、`gray_pixels`、`dither_pixels` |
+| `galaxy_etching.py` | セルへの集計、穴の配置、画像の作成 | `EtchingSettings`、`EtchingBuilder`、`soft_limit`、`gray_pixels`、`dither_pixels` |
 | `plate_writer.py` | 用紙の配置とSVG・PDFの書き出し（穴はベクトル、画像は画素） | `PlateWriterSVG`、`PlateWriterPDF` |
 | `models.py` / `mathvector.py` | 天球・原板上の座標、ICRSと銀河座標の変換、ベクトル演算 | `SpherePosition`、`PlatePosition`、`MathVector` |
 | `config.py` | プロパティファイルの読み込み、設定の接頭辞、出力先の決定 | `load_properties`、`etching_prefix`、`output_directory` |
@@ -215,6 +219,6 @@ docs/                      ドキュメント
 | テスト（`tests/`） | 対象 |
 |---|---|
 | `test_galaxy_transformer.py` | 座標変換、投影と逆投影、原板の書き出し |
-| `test_sky_light.py` | 目で見た明るさ、拡散光、背景の差し引き、端のフェード、境目での明るさのつながり |
+| `test_sky_light.py` | 明るさの測り方、拡散光、背景の差し引き、細かい構造、端のフェード、境目での明るさのつながり |
 | `test_gaia_etching.py` | 集計、原板の重なり、穴と画像の作成、列の配置、原板の選択、Gaiaの取得とキャッシュ、コマンド、同梱の設定 |
 | `test_integration.py` | 別プロセスで実行したコマンド（設定ファイル基準の入出力、`--help`、不正なオプション） |

@@ -2,8 +2,8 @@
 """Gaia DR3の光量の地図を取得して読む。ネットワーク取得は明示指定時だけ行う。
 
 ESA TAPで銀経・銀緯ビンごとに集計した光量をキャッシュし、検証してから読み込む。
-集計は恒星数ではなく SUM(10**(-0.4*(G-reference)))。星の色（BP−RP）の重みを付けた合計も一緒に取り、
-暗い所で働く目（暗所視）やV帯の明るさに直せるようにする。
+集計は恒星数ではなく SUM(10**(-0.4*(G-reference)))。暗い星だけの合計も一緒に取り、暗黒帯などの細かい構造に使う。
+星の色（BP−RP）の重みを付けた合計は、暗い所で働く目（暗所視）やV帯の明るさに直すために使う。
 参考: https://www.cosmos.esa.int/web/gaia-users/archive/programmatic-access
 """
 
@@ -41,8 +41,9 @@ COLOR_WEIGHTS = {
     "flux_scotopic": (-.201, -.2284, .02308, -8.216e-4),
     "flux_v": (.02864, -.20573, .017942, -5.444e-4),
 }
-# flux: 全天体のG帯の光量、flux_color: そのうち色の分かる天体の分、ほか: 色の分かる天体に重みを付けた合計。
-FLUX_COLUMNS = ("flux", "flux_color", *COLOR_WEIGHTS)
+# flux: 全天体のG帯の光量、flux_faint: そのうち structure-limit より暗い天体の分、flux_color: 色の分かる天体の分、
+# ほか: 色の分かる天体に重みを付けた合計。
+FLUX_COLUMNS = ("flux", "flux_faint", "flux_color", *COLOR_WEIGHTS)
 CSV_COLUMNS = ["l", "b", "source_count", *FLUX_COLUMNS]
 
 
@@ -57,6 +58,8 @@ class GaiaSettings:
     faint: float = 21.0
     reference: float = 7.5
     sky_step: float = 0.1
+    # この等級より暗い星の光を、細かい構造のために別に集計する。
+    structure: float = 17.0
 
     @classmethod
     def from_properties(cls, props, config_directory):
@@ -69,9 +72,12 @@ class GaiaSettings:
         step = positive_number(props, "galaxy.gaia.sky-bin-deg", 0.1)
         if not bright < faint <= 21 or reference > 21:
             raise ValueError("Gaia等級は 0 <= bright-limit < faint-limit <= 21 としてください。")
+        structure = positive_number(props, "galaxy.gaia.structure-limit", min(max(17., bright), faint), allow_zero=True)
+        if not bright <= structure <= faint:
+            raise ValueError("galaxy.gaia.structure-limit: bright-limit 以上、faint-limit 以下にしてください。")
         if not 0.05 <= step <= 1. or not math.isclose(round(TILE_DEG / step) * step, TILE_DEG):
             raise ValueError(f"galaxy.gaia.sky-bin-deg: {TILE_DEG}度を等分する0.05〜1度を指定してください。")
-        return cls(path, bright, faint, reference, step)
+        return cls(path, bright, faint, reference, step, structure)
 
     @property
     def shape(self):
@@ -96,8 +102,8 @@ class GaiaSettings:
 
     def provenance(self):
         return {
-            "format_version": 2, "catalogue": "gaiadr3.gaia_source",
-            "bright_exclusive": self.bright, "faint_inclusive": self.faint,
+            "format_version": 3, "catalogue": "gaiadr3.gaia_source",
+            "bright_exclusive": self.bright, "faint_inclusive": self.faint, "structure_exclusive": self.structure,
             "reference_magnitude": self.reference, "sky_bin_deg": self.sky_step,
             "longitudes": list(SKY_LONGITUDES), "latitude_limit": LATITUDE_LIMIT,
             "color_weights": {name: list(weights) for name, weights in COLOR_WEIGHTS.items()},
@@ -116,6 +122,8 @@ def build_query(settings, tile):
     return (
         f"SELECT FLOOR(l / {step:.12g}) AS lon_bin, FLOOR((b + {LATITUDE_LIMIT:.12g}) / {step:.12g}) AS lat_bin,\n"
         f"COUNT(*) AS source_count, SUM({flux}) AS flux,\n"
+        # 等級の差は100より小さいので、CEILING は structure-limit より暗い天体で1、ほかの天体で0になる。
+        f"SUM({flux} * CEILING((phot_g_mean_mag - {settings.structure:.12g}) / 100.0)) AS flux_faint,\n"
         # 色のない天体は bp_rp がNULLなので、和に入らない。
         f"SUM({flux} + 0 * bp_rp) AS flux_color{weighted}\n"
         "FROM gaiadr3.gaia_source\n"

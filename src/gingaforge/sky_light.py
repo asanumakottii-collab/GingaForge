@@ -4,10 +4,11 @@
 原板へ分ける前に空の地図の上で計算するので、原板の境目で明るさが食い違わず、作らない原板があっても結果は変わらない。
 地図は ``[銀緯, 銀経]`` の配列で、銀経は320度から0度を通って120度まで、銀緯は-20度から20度まで。
 
-1. 星の光: G帯の光量を、星の色を使って、暗い所で働く目（暗所視）の明るさに直す。
+1. 星の光: G帯の光量を、星の色を使って、V帯や暗い所で働く目（暗所視）の明るさに直す。
 2. 拡散光: 星の光が塵で散乱された光を、ぼかした星の光の一定割合として足す。
-3. 背景の差し引き: 天の川の外側にあたる明るさを引く。明るい所どうしの差は変えない。
-4. 端のフェード: 担当領域の端へ向けて光量を0にする。
+3. 背景の差し引き: 天の川の外側にあたる明るさを引き、明るい所の明るさが変わらないように戻す。
+4. 細かい構造: 数度より細かい明暗を、暗い星だけの光の明暗に置き換える。
+5. 端のフェード: 担当領域の端へ向けて光量を0にする。
 """
 
 from dataclasses import dataclass
@@ -24,9 +25,14 @@ BANDS = {"scotopic": "flux_scotopic", "v": "flux_v", "g": "flux"}
 DIFFUSE_SIGMA_DEG = 3.
 # 背景より明るいかを決めるときに空をぼかす標準偏差（度）。1個の星や細い構造だけで判定が変わらないようにする。
 SMOOTHING_SIGMA_DEG = .6
-# 空全体で暗い方からこの割合（%）にあたる明るさを、背景とみなす。
-# 約22.6等/平方秒角で、Pannekoekの眼視観測で天の川の外縁とされた明るさ（22.58等）にほぼ一致する。
-BACKGROUND_PERCENTILE = 22.
+# 空全体で暗い方からこの割合（%）にあたる明るさを、背景とみなす。2026年に投影機へ実装した版と同じ値。
+# V帯の星の光で約22.6等/平方秒角になり、Pannekoekの眼視観測で天の川の外縁とされた明るさ（22.58等）にほぼ一致する。
+BACKGROUND_PERCENTILE = 40.
+# 空全体で暗い方からこの割合（%）にあたる明るい所は、背景を引いても明るさを変えない。
+# gaia-ohp.properties の設定で、原板ごとの開口面積が2026年の実装版とほぼ同じになるように決めた値。
+BRIGHT_PERCENTILE = 92.
+# 細かい構造に使う暗い星の光で、暗い方からこの割合（%）にあたる明るさを黒とする。暗黒帯の芯が灰色に浮かないようにする。
+STRUCTURE_BLACK_PERCENTILE = 1.
 
 # 見え方を確かめる場所 ``(銀経の下端, 上端, 銀緯の下端, 上端)``（度）。先頭を明るさの基準にする。
 CHECK_REGIONS = {
@@ -52,6 +58,8 @@ class LightSettings:
     # 銀経120度・320度と、銀緯±20度へ光量を落とすフェードの幅（度）。0ならフェードしない。
     fade_width_deg: float = 0.
     fade_latitude_width_deg: float = 0.
+    # この幅（度）より細かい明暗を、暗い星だけの光から取る。0なら全部の星の光をそのまま使う。
+    structure_scale_deg: float = 0.
 
     @classmethod
     def from_properties(cls, props):
@@ -59,9 +67,9 @@ class LightSettings:
         band = props.get(f"{prefix}.band", "scotopic").strip().lower()
         if band not in BANDS:
             raise ValueError(f"{prefix}.band: {'・'.join(BANDS)} のいずれかを指定してください。")
-        return cls(band, *(positive_number(props, f"{prefix}.{key}", default, allow_zero=True) for key, default in (
-            ("diffuse-fraction", 0.), ("background-subtract", 0.),
-            ("fade.width-deg", 0.), ("fade.latitude-width-deg", 0.))))
+        return cls(band, *(positive_number(props, f"{prefix}.{key}", 0., allow_zero=True) for key in (
+            "diffuse-fraction", "background-subtract", "fade.width-deg", "fade.latitude-width-deg",
+            "structure-scale-deg")))
 
 
 @dataclass(frozen=True)
@@ -118,15 +126,31 @@ def star_light(gaia, band):
 def subtract_background(brightness, amount):
     """背景の明るさの amount 倍を引き、``(残りの明るさ, 引いた明るさ)`` を返す。
 
-    引いた残りの割合は、ぼかした明るさから決めて、元の明るさに掛ける。暗黒帯や星団などの細部は残り、
-    背景より暗い所では、明るい星も含めて0になる。明るい所を持ち上げることはしない。
+    引いた残りの割合は、ぼかした明るさから決めて、元の明るさに掛ける。背景より暗い所では、明るい星も含めて0になる。
+    天の川まで暗くならないよう、BRIGHT_PERCENTILE の明るさが引く前と同じになる倍率を、空全体に一律に掛ける。
     """
     if not amount:
         return brightness, 0.
     smooth = _blur(brightness, SMOOTHING_SIGMA_DEG)
-    black = amount * float(np.percentile(smooth, BACKGROUND_PERCENTILE))
+    background, bright = np.percentile(smooth, [BACKGROUND_PERCENTILE, BRIGHT_PERCENTILE]).tolist()
+    black = amount * background
+    if black >= bright:
+        raise ValueError("背景の差し引き: 引く明るさが、天の川の明るい所の明るさ以上です。background-subtract を下げてください。")
     gain = np.divide(np.maximum(smooth - black, 0.), smooth, out=np.zeros(smooth.shape), where=smooth > 0)
-    return brightness * gain, black
+    return brightness * gain * bright / (bright - black), black
+
+
+def replace_structure(brightness, faint, scale_deg):
+    """brightness の scale_deg（度）より細かい明暗を、暗い星だけの光 faint の明暗に置き換える。
+
+    暗い星は数が多いので粒に見えず、多くは塵の雲より遠くにあるので、暗黒帯がくっきり写る。
+    scale_deg の幅でならした明るさは brightness とほぼ同じに保つので、天の川の明るさの配分と外側の黒さは変わらない。
+    """
+    structure = np.maximum(faint - np.percentile(faint, STRUCTURE_BLACK_PERCENTILE), 0.)
+    if not structure.any():
+        raise ValueError("細かい構造に使う暗い星の光がありません。galaxy.gaia.structure-limit を faint-limit より小さくしてください。")
+    broad = _blur(structure, scale_deg)
+    return structure * np.divide(_blur(brightness, scale_deg), broad, out=np.zeros(broad.shape), where=broad > 0)
 
 
 def fade_gain(distance, width):
@@ -150,6 +174,8 @@ def finish_light(gaia, settings):
     stars = star_light(gaia, settings.band) / _solid_angle(shape)
     sky = stars + settings.diffuse_fraction * _blur(stars, DIFFUSE_SIGMA_DEG) if settings.diffuse_fraction else stars
     plate, black = subtract_background(sky, settings.background_subtract)
+    if settings.structure_scale_deg:
+        plate = replace_structure(plate, gaia["flux_faint"] / _solid_angle(shape), settings.structure_scale_deg)
     longitudes, latitudes = ((edges[:-1] + edges[1:]) / 2 for edges in _edges(shape))
     west, east = SKY_LONGITUDES
     # フェードは差し引きの後に掛ける。先に掛けると、暗くした端が背景の明るさに混ざる。
