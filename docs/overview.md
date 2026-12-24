@@ -5,29 +5,24 @@ GingaForgeの全体像をまとめます。インストールと基本の使い�
 
 ## 処理の流れ
 
-どちらのコマンドも同じ処理を通ります。違うのは設定ファイルの値です。
-
 ```mermaid
 flowchart TD
     A["Gaia Archive<br/>（--download-gaia のときだけ通信）"] --> B["source/gaia/<br/>0.1度ごとの光量のキャッシュ"]
     B --> C["原板セルへの集計<br/>（平らな原板へ投影して分配）"]
     C --> D["天の川強調<br/>（milky-way = yes のとき）"]
     D --> I["端のフェード<br/>（fade.width-deg > 0 のとき）"]
-    I --> E{"render"}
-    E -->|holes| F["円形の穴を配置"]
-    E -->|"gray / dither"| G["開口率の画像を作成"]
-    F --> H["SVG・PDF"]
-    G --> H
+    I --> G["開口率の画像を作成<br/>（render: gray / dither）"]
+    G --> H["SVG・PDF"]
 ```
 
 | 段階 | 内容 | 主な処理 |
 |---|---|---|
 | 取得 | Gaia DR3の全天体を空の区画ごとに集計して保存する | `gaia_catalog.download_gaia` |
 | 読み込み | キャッシュの条件とチェックサムを確かめて読む | `gaia_catalog.iter_flux_bins` |
-| 集計 | 空の区画の光量を、原板上のセルごとの必要な開口面積にする | `EtchingBuilder.add_bin` |
-| 強調 | 背景に相当する明るさを差し引く | `EtchingBuilder._enhance_milky_way` |
-| フェード | 銀経320度・120度へ向けて光量を0にする | `EtchingBuilder._faded`、`fade_gain` |
-| 描画 | 開口面積を穴または画像にする | `EtchingBuilder.build` / `build_raster` |
+| 集計 | 空の区画の光量を、原板上のセルごとの必要な開口面積にする | `PlateBuilder.add_bin` |
+| 強調 | 背景に相当する明るさを差し引く | `PlateBuilder._enhance_milky_way` |
+| フェード | 銀経320度・120度へ向けて光量を0にする | `PlateBuilder._faded`、`fade_gain` |
+| 描画 | 開口面積を階調・点描の画像にする | `PlateBuilder.build_raster` |
 | 書き出し | 用紙に配置してSVG・PDFにする | `plate_writer` |
 
 既存の原板は、読み込みから描画までが成功した後で上書きします。途中で失敗しても前回の原板は残ります。
@@ -43,29 +38,27 @@ flowchart TD
 | 開口率 | セルの必要な開口面積 ÷ セルの面積 |
 | 列 | 用紙を横に等分した区画。`plate.select` の原板を上から並べる。列ごとに設定を変えて比べられる（`column.count`） |
 
-## 方式とコマンド
+## コマンド
 
 | コマンド | 用途 | 設定ファイル | 出力（同梱設定） |
 |---|---|---|---|
-| `gaia-etch` | 金属エッチング | `gaia-etch.properties` | `output/gaia-etch/inverted/gaia-etch.pdf`・`gaia-etch-*.svg` |
 | `gaia-ohp` | OHPフィルム印刷 | `gaia-ohp.properties` | `output/gaia-ohp/inverted/gaia-ohp.pdf`・`gaia-ohp-*.svg` |
 
-`gingaforge gaia-ohp` は `gingaforge gaia-etch -f gaia-ohp.properties` と同じです。
 `gingaforge` コマンドは `python -m gingaforge` でも実行できます。
 
-同梱の設定の主な違いは次のとおりです。
+同梱の設定の主な値は次のとおりです。
 
-| 設定 | `gaia-etch` | `gaia-ohp` |
-|---|---:|---:|
-| 描き方 `render` | holes（円形の穴） | gray（階調） |
-| 集計セル `cell-size-mm` | 0.4 mm | 0.056 mm |
-| 光量倍率 `flux-gain` | 0.05 | 0.7 |
-| 天の川強調 `milky-way` | no | yes |
-| 端のフェード `fade.width-deg` | なし | 15度 |
-| 原板の距離 `plate-distance` | 50 mm | 400 mm |
-| レンズの焦点距離 `focal-length` | 19 mm | 30 mm |
-| 原板枠の直径 `plate.frame-diameter` | 138.5 mm（自動計算） | 50 mm |
-| 用紙 | 2枚（1枚に1原板） | 1枚（2原板 × 3列 × 2行の計12枚） |
+| 設定 | 値 |
+|---|---:|
+| 描き方 `render` | gray（階調） |
+| 集計セル `cell-size-mm` | 0.056 mm |
+| 光量倍率 `flux-gain` | 0.7 |
+| 天の川強調 `milky-way` | yes |
+| 端のフェード `fade.width-deg` | 15度 |
+| 原板の距離 `plate-distance` | 400 mm |
+| レンズの焦点距離 `focal-length` | 30 mm |
+| 原板枠の直径 `plate.frame-diameter` | 50 mm |
+| 用紙 | 1枚（3原板 × 3列の計9枚） |
 
 ### オプション
 
@@ -76,7 +69,7 @@ flowchart TD
 | `-mirrored` | SVG・PDFを出力し、PDFの各ページの次に裏面印刷用の左右反転を追加（表1・裏1・表2・裏2…） |
 | `--download-gaia` | Gaiaの光量を取得してから生成 |
 
-`-svg`・`-pdf`・`-mirrored` は同時に指定できません。一覧は `gingaforge <コマンド> --help` で表示します。
+`-svg`・`-pdf`・`-mirrored` は同時に指定できません。一覧は `gingaforge gaia-ohp --help` で表示します。
 
 `--download-gaia` が必要なのは、初回と `galaxy.gaia.*` の等級・集計幅を変えたときです。
 寸法・明るさ・描き方だけを変えたときは再取得しません。通常の実行は通信しません。
@@ -115,18 +108,18 @@ flowchart TD
 
 1枚の大きさの上限は、横が 210 mm ÷ `column.count`、縦が 297 mm ÷ 1列の枚数（`plate.per-column`、省略時は選んだ数 × `plate.repeat`）です。
 
-同梱の `gaia-etch` は1列に N1・N0 の2枚、`gaia-ohp` は3列に N1・N0・S0 の3枚ずつを、それぞれ1用紙に並べます。
+同梱の `gaia-ohp` は、3列に N1・N0・S0 の3枚ずつを1用紙に並べます。
 
 ```
- gaia-etch-0       gaia-ohp-0
-+-----------+     +-----------------+
-|    N1     |     | N1   | N1  | N1  |
-|           |     |      |     |     |
-|-----------|     | N0   | N0  | N0  |
-|    N0     |     |      |     |     |
-|           |     | S0   | S0  | S0  |
-+-----------+     +-----------------+
-                    #1     #2    #3
+ gaia-ohp-0
++------------------+
+| N1   | N1  | N1  |
+|      |     |     |
+| N0   | N0  | N0  |
+|      |     |     |
+| S0   | S0  | S0  |
++------------------+
+  #1     #2    #3
 ```
 
 PDFは倍率100%・「用紙に合わせる」なしで印刷してください。詳しい決まりは
@@ -140,8 +133,6 @@ PDFは倍率100%・「用紙に合わせる」なしで印刷してください�
 
 ```
 output/
-  gaia-etch/inverted/       gaia-etch.properties の出力（color.invert = yes）
-  gaia-etch/normal/         gaia-etch.properties を color.invert = no で生成したもの
   gaia-ohp/inverted/        gaia-ohp.properties の出力（color.invert = yes）
 ```
 
@@ -153,7 +144,7 @@ PDFは全用紙を1つのファイル `<設定ファイル名>.pdf` に、用紙
 
 ```sh
 cp gaia-ohp.properties gaia-test.properties
-.venv/bin/gingaforge gaia-etch -f gaia-test.properties    # output/gaia-test/ に出力
+.venv/bin/gingaforge gaia-ohp -f gaia-test.properties    # output/gaia-test/ に出力
 ```
 
 ## 設定ファイル
@@ -166,10 +157,10 @@ cp gaia-ohp.properties gaia-test.properties
 
 ## ライブラリとして使う
 
-原板は `gingaforge.gaia_etch.generate` でも生成できます。戻り値は出力フォルダです。
+原板は `gingaforge.gaia_ohp.generate` でも生成できます。戻り値は出力フォルダです。
 
 ```python
-from gingaforge.gaia_etch import generate
+from gingaforge.gaia_ohp import generate
 
 generate("gaia-ohp.properties", formats=("svg", "pdf-mirrored"))
 ```
@@ -181,7 +172,6 @@ generate("gaia-ohp.properties", formats=("svg", "pdf-mirrored"))
 
 ```
 pyproject.toml             パッケージ定義（gingaforge コマンド）
-gaia-etch.properties       金属エッチング用の設定
 gaia-ohp.properties        OHPフィルム印刷用の設定
 src/gingaforge/            ライブラリ本体
 source/gaia/               Gaiaのキャッシュ（gitの対象外）
@@ -193,11 +183,11 @@ docs/                      ドキュメント
 | モジュール（`src/gingaforge/`） | 役割 | 主なもの |
 |---|---|---|
 | `cli.py` | 共通コマンド `gingaforge` | `main` |
-| `gaia_etch.py` | 設定の検査、原板の選択、列・行の展開、生成全体の進行 | `generate`、`main` |
+| `gaia_ohp.py` | 設定の検査、原板の選択、列・行の展開、生成全体の進行 | `generate`、`main` |
 | `gaia_catalog.py` | Gaia DR3の光量の取得、キャッシュの検証・読み込み | `GaiaSettings`、`download_gaia`、`iter_flux_bins` |
 | `galaxy_geometry.py` | 担当領域、レンズの公式、投影・逆投影 | `REGIONS`、`GalaxyTransformer` |
-| `galaxy_etching.py` | セルへの集計、天の川強調、端のフェード、穴の配置、画像の作成 | `EtchingSettings`、`EtchingBuilder`、`fade_gain`、`gray_pixels`、`dither_pixels` |
-| `plate_writer.py` | 用紙の配置とSVG・PDFの書き出し（穴はベクトル、画像は画素） | `PlateWriterSVG`、`PlateWriterPDF` |
+| `galaxy_plate.py` | セルへの集計、天の川強調、端のフェード、画像の作成 | `PlateSettings`、`PlateBuilder`、`fade_gain`、`gray_pixels`、`dither_pixels` |
+| `plate_writer.py` | 用紙の配置とSVG・PDFの書き出し（枠と文字はベクトル、画像は画素） | `PlateWriterSVG`、`PlateWriterPDF` |
 | `models.py` / `mathvector.py` | 天球・原板上の座標、ICRSと銀河座標の変換、ベクトル演算 | `SpherePosition`、`PlatePosition`、`MathVector` |
 | `config.py` | プロパティファイルの読み込み、出力先の決定 | `load_properties`、`output_directory` |
 
@@ -210,5 +200,5 @@ docs/                      ドキュメント
 | テスト（`tests/`） | 対象 |
 |---|---|
 | `test_galaxy_transformer.py` | 座標変換、投影と逆投影、原板の書き出し |
-| `test_gaia_etching.py` | 集計、天の川強調、端のフェード、穴と画像の作成、列と行の配置、原板の選択、Gaiaキャッシュ、コマンド、同梱の設定 |
+| `test_gaia_ohp.py` | 集計、天の川強調、端のフェード、画像の作成、列と行の配置、原板の選択、Gaiaキャッシュ、コマンド、同梱の設定 |
 | `test_integration.py` | 別プロセスで実行したコマンド（設定ファイル基準の入出力、`--help`、不正なオプション） |

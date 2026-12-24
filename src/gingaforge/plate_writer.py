@@ -19,11 +19,10 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #
-"""原板データをSVGまたは印刷用PDFとして書き出すモジュールです。穴はベクトル、開口率の画像は画素で書き出します。"""
+"""原板データをSVGまたは印刷用PDFとして書き出すモジュールです。枠と文字はベクトル、開口率の画像は画素で書き出します。"""
 
 import base64
 from io import BytesIO
-import math
 import os
 import tempfile
 from xml.sax.saxutils import escape
@@ -126,29 +125,12 @@ class _PlateWriterBase:
                     label += f" #{column + 1}"
                 self._draw_frame(self._page(page), self._get_cx(column), cy, label)
 
-    def inside_frame(self, x, y, margin=0.):
-        """原板中心からの位置 (x, y) が、枠の縁から margin 以上内側にあるか。"""
-        if not (math.isfinite(x) and math.isfinite(y)):
-            return False
-        return math.hypot(x, y) + margin <= self.r
-
-    def write_hole(self, dir_, index, x, y, r, column=0):
-        """列 column の原板 ``(dir_, index)`` の中心からの位置 (x, y) に、半径 r の穴を出力します。
-
-        並べない原板と枠の外は無視します。繰り返した原板にはすべて出力します。
-        """
-        self.write_frames()
-        if not self.inside_frame(x, y):
-            return
-        cx = self._get_cx(column)
-        for page, cy in self.slots.get((dir_, index), ()):
-            self._draw_hole(self._page(page), cx + x, cy + y, r)
-
     def write_image(self, dir_, index, pixels, left, top, width, height, column=0):
         """列 column の原板に、開口率の画像 pixels（uint8、255が光を通す）を枠の円で切り抜いて出力します。
 
         left・top は原板中心から画像の左上まで、width・height は画像の大きさ (mm)。
-        白地に黒穴（color.invert = no）では、光を通す所を黒にするため値を反転します。
+        白地に黒（color.invert = no）では、光を通す所を黒にするため値を反転します。
+        並べない原板は無視します。繰り返した原板にはすべて出力します。
         """
         from PIL import Image
 
@@ -166,9 +148,9 @@ class _PlateWriterBase:
 
 
 class PlateWriterPDF(_PlateWriterBase):
-    """ISO A4（210 x 297 mm）のPDFをベクトルで書き出します。全用紙を1つのPDFに、用紙の順にページとして入れます。
+    """ISO A4（210 x 297 mm）のPDFを書き出します。全用紙を1つのPDFに、用紙の順にページとして入れます。
 
-    穴・画像は用紙をまたいで任意の順に届くため、用紙ごとに描画の命令を記録し、閉じるときに順に描く。
+    画像は用紙をまたいで任意の順に届くため、用紙ごとに描画の命令を記録し、閉じるときに順に描く。
     """
 
     def __init__(self, *args, mirrored=False, **kwargs):
@@ -221,12 +203,6 @@ class PlateWriterPDF(_PlateWriterBase):
             canvas.setFillGray(0)
             stroke, fill = (0, 1) if self.invert_color else (1, 0)
             canvas.circle(self._x(cx), self._y(cy), self._x(self.r), stroke=stroke, fill=fill)
-        out.append(draw)
-
-    def _draw_hole(self, out, x, y, r):
-        def draw(canvas):
-            canvas.setFillGray(1 if self.invert_color else 0)
-            canvas.circle(self._x(x), self._y(y), self._x(r), stroke=0, fill=1)
         out.append(draw)
 
     def _draw_image(self, out, cx, cy, image, x, y, width, height):
@@ -312,10 +288,6 @@ class PlateWriterSVG(_PlateWriterBase):
                   f"fill=\"{'black' if self.invert_color else 'none'}\" "
                   f"stroke=\"{'white' if self.invert_color else 'black'}\" "
                   f"stroke-width=\"0.1mm\" />")
-
-    def _draw_hole(self, out, x, y, r):
-        out.write(f"<circle cx=\"{x}mm\" cy=\"{y}mm\" r=\"{r}mm\" "
-                  f"fill=\"{'white' if self.invert_color else 'black'}\"/>")
 
     def _draw_image(self, out, cx, cy, image, x, y, width, height):
         # 切り抜きの名前は枠の中心で決める（1つの枠に画像は1枚）。

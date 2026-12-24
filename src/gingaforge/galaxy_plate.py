@@ -1,20 +1,15 @@
 # Copyright (C) 2026 東京大学地文研究会天文部; GPL-2.0-or-later
-"""Gaiaの局所光量を、最小径・金属幅を満たす円形穴、または開口率の画像にする。
+"""Gaiaの局所光量を、OHP印刷用の開口率の画像（階調・点描）にする。
 
-穴は個々の恒星ではなく局所的な合計光量の標本。全穴を同じ直径にし、
-固定ピッチの候補格子の一部を選ぶことで、原板全体の最小金属幅を保証する。
-OHP印刷用の画像（階調・点描）では、セルの必要穴面積をセル面積で割った開口率を、
-プリンターの画素に合わせた解像度で描く。
+セルに必要な開口面積をセル面積で割った開口率を、プリンターの画素に合わせた解像度で描く。
 Gaiaの集計ビンの光量は、原板上でビンとセルが重なる面積に比例して分配する。
-天の川強調を有効にすると、背景に相当する一様な明るさを差し引いてから穴・画像にする。
+天の川強調を有効にすると、背景に相当する一様な明るさを差し引いてから画像にする。
 端のフェードを有効にすると、担当領域の両端の銀経120度・320度に近づくほど開口を絞り、そこで光量を0にする。
 """
 
 from collections import defaultdict
-from array import array
 from dataclasses import dataclass
 import math
-import random
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -103,24 +98,7 @@ def dither_pixels(fraction):
     return pixels
 
 
-class _Holes:
-    """大量の穴を座標配列で保持し、``(dir, index, x, y)`` として返す。"""
-    def __init__(self):
-        self.coordinates = array("d")
-
-    def append(self, x, y, region):
-        self.coordinates.extend((x, y, region))
-
-    def __len__(self):
-        return len(self.coordinates) // 3
-
-    def __iter__(self):
-        for i in range(0, len(self.coordinates), 3):
-            x, y, region = self.coordinates[i:i + 3]
-            yield (*divmod(int(region), 2), x, y)
-
-
-RENDERS = ("holes", "gray", "dither")
+RENDERS = ("gray", "dither")
 
 # 光量を0にする銀経（度）。担当領域（320度から0度を通って120度まで）の両端。
 FADE_LONGITUDES = (120., 320.)
@@ -142,52 +120,34 @@ def fade_gain(longitude, width):
 
 
 @dataclass(frozen=True)
-class EtchingSettings:
-    min_diameter_mm: float = 0.02
-    min_web_mm: float = 0.02
+class PlateSettings:
     cell_mm: float = 0.2
     flux_gain: float = 1.
-    seed: int = 0
     scale: float = 1.
-    # 天の川強調。既定は無効で、光量に比例した従来の穴面積になる。
+    # 天の川強調。既定は無効で、光量に比例した開口面積になる。
     milky_way: bool = False
     milky_way_black_percentile: float = 40.
     milky_way_anchor_percentile: float = 95.
     milky_way_gamma: float = 1.
     milky_way_smoothing_mm: float = 1.
-    # 描き方。holes: 円形の穴、gray: 開口率の階調画像、dither: 開口率を誤差拡散した点の画像。
-    render: str = "holes"
+    # 描き方。gray: 開口率の階調画像、dither: 開口率を誤差拡散した点の画像。
+    render: str = "gray"
     raster_dpi: float = 1200.
     # 銀経120度・320度へ光量を落とすフェードの経度幅（度）。0ならフェードしない。
     fade_width_deg: float = 0.
 
     @classmethod
     def from_properties(cls, props):
-        # 金属エッチング用は galaxy.etch.*、OHP印刷用は galaxy.ohp.* と書ける。中身は同じ設定。
-        prefixes = {p for p in ("galaxy.etch", "galaxy.ohp") if any(k.startswith(p + ".") for k in props)}
-        if len(prefixes) > 1:
-            raise ValueError("galaxy.etch.* と galaxy.ohp.* は同じ設定です。どちらか一方だけで書いてください。")
-        prefix = prefixes.pop() if prefixes else "galaxy.etch"
-        diameter = positive_number(props, f"{prefix}.min-hole-diameter-mm", .02)
-        web = positive_number(props, f"{prefix}.min-web-mm", .02)
+        prefix = "galaxy.ohp"
         cell = positive_number(props, f"{prefix}.cell-size-mm", .2)
         gain = positive_number(props, f"{prefix}.flux-gain", 1.)
         scale = positive_number(props, "scale", 1.)
-        try:
-            seed = int(props.get(f"{prefix}.seed", 0))
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"{prefix}.seed: 整数を指定してください。") from exc
-        render = props.get(f"{prefix}.render", "holes").strip().lower()
+        render = props.get(f"{prefix}.render", "gray").strip().lower()
         if render not in RENDERS:
             raise ValueError(f"{prefix}.render: {'・'.join(RENDERS)} のいずれかを指定してください。")
         dpi = positive_number(props, f"{prefix}.raster-dpi", 1200.)
         if not 72 <= dpi <= 2400:
             raise ValueError(f"{prefix}.raster-dpi: 72以上2400以下にしてください。")
-        # 穴の候補格子の制約。画像では穴を使わないため検査しない。
-        if render == "holes" and cell < diameter + web:
-            raise ValueError(f"{prefix}.cell-size-mm は最小穴径＋最小金属幅以上にしてください。")
-        if render == "holes" and cell / (diameter + web) > 100:
-            raise ValueError("1セルの候補点が多すぎます。cell-size-mm / (穴径+金属幅) <= 100 としてください。")
         milky_way = props.get(f"{prefix}.milky-way", "no").strip().lower() in {"y", "yes", "true"}
         black = positive_number(props, f"{prefix}.milky-way.black-percentile", 40., allow_zero=True)
         anchor = positive_number(props, f"{prefix}.milky-way.anchor-percentile", 95.)
@@ -198,28 +158,20 @@ class EtchingSettings:
         if smoothing / cell > 50:
             raise ValueError(f"{prefix}.milky-way.smoothing-mm は cell-size-mm の50倍以下にしてください。")
         fade_width = positive_number(props, f"{prefix}.fade.width-deg", 0., allow_zero=True)
-        return cls(diameter, web, cell, gain, seed, scale, milky_way, black, anchor, gamma, smoothing,
-                   render, dpi, fade_width)
+        return cls(cell, gain, scale, milky_way, black, anchor, gamma, smoothing, render, dpi, fade_width)
 
 
-class EtchingBuilder:
+class PlateBuilder:
     def __init__(self, transformer, settings, frame_radius, plates=None):
-        """半径 frame_radius の円形枠の内側に穴・画像を置く。
+        """半径 frame_radius の円形枠の内側に画像を置く。
 
-        plates: 穴・画像を作る原板 ``(出力位置, 番号)`` の集合。Noneなら全原板。
+        plates: 画像を作る原板 ``(出力位置, 番号)`` の集合。Noneなら全原板。
         """
         self.transformer = transformer
         self.regions = [region for region in range(len(transformer.LONGITUDE_REGIONS))
                         if plates is None or divmod(region, 2) in plates]
         self.settings = settings
-        self.radius = settings.min_diameter_mm * settings.scale / 2
-        # 最終寸法における丸め誤差も安全側へ寄せる。
-        self.pitch = (settings.min_diameter_mm + settings.min_web_mm) * settings.scale * (1 + 1e-10)
-        self.sites_per_side = max(1, math.floor(settings.cell_mm * settings.scale / self.pitch + 1e-8))
-        # 穴はセルを候補格子の整数倍にそろえる。画像には候補格子がないため、セル幅をそのまま使う。
-        self.cell = (self.sites_per_side * self.pitch if settings.render == "holes"
-                     else settings.cell_mm * settings.scale)
-        self.quantum_area = math.pi * self.radius ** 2
+        self.cell = settings.cell_mm * settings.scale
         self.reference_area = math.pi * transformer.radius ** 2 * settings.flux_gain
         self.frame_radius = frame_radius
         self.cells = defaultdict(float)
@@ -264,21 +216,6 @@ class EtchingBuilder:
             pp = self.transformer.transform_unit(SpherePosition.from_galactic(longitude, latitude), *unit)
             self._corners[key] = pp.xmm, pp.ymm
         return self._corners[key]
-
-    def _candidates(self, unit, ix, iy):
-        n = self.sites_per_side
-        for j in range(n):
-            y = (iy * n + j + .5) * self.pitch
-            for i in range(n):
-                x = (ix * n + i + .5) * self.pitch
-                # 枠外で穴が切れたり、周囲の金属幅が不足するのを避ける。
-                margin = self.radius + self.settings.min_web_mm * self.settings.scale
-                if math.hypot(x, y) + margin > self.frame_radius:
-                    continue
-                sp = self.transformer.inverse_transform_unit(x, y, *unit)
-                if self.transformer.assigned_unit(sp) != unit:
-                    continue
-                yield x, y
 
     def _solid_angle_deg2(self, unit, ix, iy):
         """セルが天球上で占める立体角（平方度）。偏心投影機でもドーム中心から見た空の広さ。"""
@@ -349,7 +286,7 @@ class EtchingBuilder:
         return {key: area * gain(key) if area and key[:2] in selected else area for key, area in cells.items()}
 
     def _cells_to_place(self):
-        """穴・画像にする各セルの必要面積。天の川強調を使った場合は、黒点・基準点などを ``self.milky_way`` に記録する。
+        """画像にする各セルの必要面積。天の川強調を使った場合は、黒点・基準点などを ``self.milky_way`` に記録する。
 
         フェードは強調の後に掛ける。先に掛けると、暗くした端が黒点・基準点の分布に混ざるため。
         """
@@ -359,45 +296,10 @@ class EtchingBuilder:
             cells, self.milky_way = self.cells, None
         return self._faded(cells) if self.settings.fade_width_deg else cells
 
-    def build(self):
-        """穴と、原板ごとの ``{plate, holes, linear_area_mm2, requested_area_mm2, capacity_loss_area_mm2}`` を返す。
-
-        ``linear_area_mm2`` は強調前（G帯光量に比例）の要求面積。
-        """
-        holes, plates = _Holes(), []
-        cells = self._cells_to_place()
-        for region in self.regions:
-            unit = divmod(region, 2)
-            rng = random.Random(self.settings.seed + region)
-            # 蛇行順の誤差繰越。各セルの誤差は最小穴1個未満、原板全体では半個以内。
-            keys = sorted((key for key in cells if key[:2] == unit),
-                          key=lambda key: (key[3], key[2] if key[3] % 2 == 0 else -key[2]))
-            carry = .5
-            linear = requested = achievable = 0.
-            hole_count = 0
-            for key in keys:
-                area = cells[key]
-                linear += self.cells[key]
-                requested += area
-                candidates = list(self._candidates(unit, key[2], key[3]))
-                target = min(area / self.quantum_area, len(candidates))
-                achievable += target * self.quantum_area
-                number = min(len(candidates), math.floor(target + carry))
-                carry += target - number
-                rng.shuffle(candidates)
-                for x, y in candidates[:number]:
-                    holes.append(x, y, region)
-                hole_count += number
-            plates.append({
-                "plate": ("N" if unit[0] == 0 else "S") + str(unit[1]),
-                "holes": hole_count, "linear_area_mm2": linear, "requested_area_mm2": requested,
-                "capacity_loss_area_mm2": max(0., requested - achievable),
-            })
-        return holes, plates
-
     def build_raster(self):
         """開口率の画像と、原板ごとの ``{plate, max_open_fraction, open_area_mm2, linear_area_mm2,
         requested_area_mm2, capacity_loss_area_mm2}`` を返す。
+        ``linear_area_mm2`` は強調前（G帯光量に比例）の要求面積。
 
         画像は ``(dir, index, pixels, left, top, width, height)`` で、pixels は raster-dpi の uint8（255が光を通す）、
         left・top は原板中心から画像の左上まで、width・height は画像の大きさ（mm）。
