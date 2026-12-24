@@ -14,8 +14,8 @@ Gaia データ
 
   次のものには GPL ではなく、Gaia データの利用条件が適用されます。
 
-  - output/gaia-etch/ と output/gaia-ohp/ の原板
-    （Gaia DR3 の G 帯光量を集計・加工して生成したもの）
+  - output/ の原板（gaia-etch・gaia-ohp・gaia-ohp-test）
+    （Gaia DR3 の光量と色を集計・加工し、推定した拡散光を加えて生成したもの）
   - docs/images/plates.png と docs/images/render-modes.png
     （上記の原板から作成したプレビュー画像）
   - --download-gaia で取得するデータ（リポジトリには含みません）

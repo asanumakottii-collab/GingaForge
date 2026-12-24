@@ -10,10 +10,9 @@ GingaForgeの全体像をまとめます。インストールと基本の使い�
 ```mermaid
 flowchart TD
     A["Gaia Archive<br/>（--download-gaia のときだけ通信）"] --> B["source/gaia/<br/>0.1度ごとの光量のキャッシュ"]
-    B --> C["原板セルへの集計<br/>（平らな原板へ投影して分配）"]
-    C --> D["天の川強調<br/>（milky-way = yes のとき）"]
-    D --> I["端のフェード<br/>（fade.width-deg > 0 のとき）"]
-    I --> E{"render"}
+    B --> C["空の光の仕上げ<br/>（目で見た明るさ・拡散光・背景の差し引き・端のフェード）"]
+    C --> D["原板セルへの集計<br/>（平らな原板へ投影して分配）"]
+    D --> E{"render"}
     E -->|holes| F["円形の穴を配置"]
     E -->|"gray / dither"| G["開口率の画像を作成"]
     F --> H["SVG・PDF"]
@@ -22,22 +21,24 @@ flowchart TD
 
 | 段階 | 内容 | 主な処理 |
 |---|---|---|
-| 取得 | Gaia DR3の全天体を空の区画ごとに集計して保存する | `gaia_catalog.download_gaia` |
-| 読み込み | キャッシュの条件とチェックサムを確かめて読む | `gaia_catalog.iter_flux_bins` |
-| 集計 | 空の区画の光量を、原板上のセルごとの必要な開口面積にする | `EtchingBuilder.add_bin` |
-| 強調 | 背景に相当する明るさを差し引く | `EtchingBuilder._enhance_milky_way` |
-| フェード | 銀経320度・120度へ向けて光量を0にする | `EtchingBuilder._faded`、`fade_gain` |
+| 取得 | Gaia DR3の全天体を0.1度ごとのビンに集計して保存する | `gaia_catalog.download_gaia` |
+| 読み込み | キャッシュの条件とチェックサムを確かめ、空全体の光量の地図にする | `gaia_catalog.load_sky` |
+| 光の仕上げ | 暗い所で働く目の明るさに直し、拡散光を足し、背景を引き、端を暗くする | `sky_light.finish_light` |
+| 集計 | 空のビンの光量を、原板上のセルごとの必要な開口面積にする | `EtchingBuilder.add_bin` |
 | 描画 | 開口面積を穴または画像にする | `EtchingBuilder.build` / `build_raster` |
 | 書き出し | 用紙に配置してSVG・PDFにする | `plate_writer` |
 
+光の仕上げは、原板へ分ける前に空の地図の上で行います。原板の境目の両側で明るさが食い違わないようにするためです。
 既存の原板は、読み込みから描画までが成功した後で上書きします。途中で失敗しても前回の原板は残ります。
 
 ### 用語
 
 | 用語 | 意味 |
 |---|---|
-| 原板（原板） | 投影機に入れる1枚分の円形の版。N0・N1・S0・S1の4枚で担当領域を覆う |
-| 集計ビン | Gaiaの光量を合計する空の区画（同梱設定は銀経・銀緯0.1度） |
+| 原板 | 投影機に入れる1枚分の円形の版。N0・N1・S0・S1の4枚で担当領域を覆う |
+| 集計ビン | Gaiaの光量を合計する空の範囲（同梱設定は銀経・銀緯0.1度） |
+| 区画 | `--download-gaia` が1回の照会で取得する空の範囲（10度四方） |
+| 拡散光 | 星の光が塵で散乱された淡い光。Gaiaのカタログに写らないため、推定して足す |
 | セル | 原板上で光量をまとめる正方形の区画（`cell-size-mm`） |
 | 開口面積 | 光を通す面積。投影の明るさはこの面積に比例するものとして扱う |
 | 開口率 | セルの必要な開口面積 ÷ セルの面積 |
@@ -51,6 +52,7 @@ flowchart TD
 | `gaia-ohp` | OHPフィルム印刷 | `gaia-ohp.properties` | `output/gaia-ohp/inverted/gaia-ohp.pdf`・`gaia-ohp-*.svg` |
 
 `gingaforge gaia-ohp` は `gingaforge gaia-etch -f gaia-ohp.properties` と同じです。
+背景の差し引き方を1枚の試し刷りで比べるときは、`gingaforge gaia-ohp -f gaia-ohp-test.properties` を使います（[ドームでの合わせ方](gaia.md#ドームでの合わせ方)）。
 `gingaforge` コマンドは `python -m gingaforge` でも実行できます。
 
 同梱の設定の主な違いは次のとおりです。
@@ -60,12 +62,12 @@ flowchart TD
 | 描き方 `render` | holes（円形の穴） | gray（階調） |
 | 集計セル `cell-size-mm` | 0.4 mm | 0.056 mm |
 | 光量倍率 `flux-gain` | 0.05 | 0.7 |
-| 天の川強調 `milky-way` | no | yes |
-| 端のフェード `fade.width-deg` | なし | 15度 |
+| 背景を引く量 `background-subtract` | 0（引かない） | 1（天の川の外側が黒） |
+| 端のフェード `fade.*` | なし | 銀経15度・銀緯5度 |
 | 原板の距離 `plate-distance` | 50 mm | 400 mm |
 | レンズの焦点距離 `focal-length` | 19 mm | 30 mm |
 | 原板枠の直径 `plate.frame-diameter` | 138.5 mm（自動計算） | 50 mm |
-| 用紙 | 2枚（1枚に1原板） | 1枚（2原板 × 3列 × 2行の計12枚） |
+| 用紙 | 1枚（2原板） | 1枚（3原板 × 3列の計9枚） |
 
 ### オプション
 
@@ -131,7 +133,7 @@ flowchart TD
 
 PDFは倍率100%・「用紙に合わせる」なしで印刷してください。詳しい決まりは
 [原板枠と用紙の配置](gaia.md#原板枠と用紙の配置)、[列ごとに設定を変えて並べる](gaia.md#列ごとに設定を変えて並べる)、
-[行で同じ原板を並べる](gaia.md#行で同じ原板を並べる)を参照してください。
+[同じ原板を繰り返して並べる](gaia.md#同じ原板を繰り返して並べる)を参照してください。
 
 ## 出力先
 
@@ -143,6 +145,7 @@ output/
   gaia-etch/inverted/       gaia-etch.properties の出力（color.invert = yes）
   gaia-etch/normal/         gaia-etch.properties を color.invert = no で生成したもの
   gaia-ohp/inverted/        gaia-ohp.properties の出力（color.invert = yes）
+  gaia-ohp-test/inverted/   gaia-ohp-test.properties の出力（color.invert = yes）
 ```
 
 PDFは全用紙を1つのファイル `<設定ファイル名>.pdf` に、用紙の順にページとして入れます。SVGは1ファイル1用紙で、`<設定ファイル名>-<用紙番号>.svg` です。
@@ -152,8 +155,8 @@ PDFは全用紙を1つのファイル `<設定ファイル名>.pdf` に、用紙
 既存の原板を残したまま試す場合は、設定ファイルを同じフォルダに別名でコピーして指定します。
 
 ```sh
-cp gaia-ohp.properties gaia-test.properties
-.venv/bin/gingaforge gaia-etch -f gaia-test.properties    # output/gaia-test/ に出力
+cp gaia-ohp.properties my-plate.properties
+.venv/bin/gingaforge gaia-ohp -f my-plate.properties    # output/my-plate/ に出力
 ```
 
 ## 設定ファイル
@@ -183,6 +186,7 @@ generate("gaia-ohp.properties", formats=("svg", "pdf-mirrored"))
 pyproject.toml             パッケージ定義（gingaforge コマンド）
 gaia-etch.properties       金属エッチング用の設定
 gaia-ohp.properties        OHPフィルム印刷用の設定
+gaia-ohp-test.properties   背景の差し引き方を比べる、OHPの試し刷り用の設定
 src/gingaforge/            ライブラリ本体
 source/gaia/               Gaiaのキャッシュ（gitの対象外）
 output/                    生成物
@@ -193,13 +197,14 @@ docs/                      ドキュメント
 | モジュール（`src/gingaforge/`） | 役割 | 主なもの |
 |---|---|---|
 | `cli.py` | 共通コマンド `gingaforge` | `main` |
-| `gaia_etch.py` | 設定の検査、原板の選択、列・行の展開、生成全体の進行 | `generate`、`main` |
-| `gaia_catalog.py` | Gaia DR3の光量の取得、キャッシュの検証・読み込み | `GaiaSettings`、`download_gaia`、`iter_flux_bins` |
-| `galaxy_geometry.py` | 担当領域、レンズの公式、投影・逆投影 | `REGIONS`、`GalaxyTransformer` |
-| `galaxy_etching.py` | セルへの集計、天の川強調、端のフェード、穴の配置、画像の作成 | `EtchingSettings`、`EtchingBuilder`、`fade_gain`、`gray_pixels`、`dither_pixels` |
+| `gaia_etch.py` | 設定の検査、原板の選択、列の展開、生成全体の進行、見え方の確認の表 | `generate`、`main` |
+| `gaia_catalog.py` | Gaia DR3の光量の取得、キャッシュの検証・読み込み | `GaiaSettings`、`download_gaia`、`load_sky` |
+| `sky_light.py` | 空の光の仕上げ（目で見た明るさ、拡散光、背景の差し引き、端のフェード） | `LightSettings`、`finish_light`、`CHECK_REGIONS` |
+| `galaxy_geometry.py` | 担当領域、原板の重なり、レンズの公式、投影・逆投影 | `REGIONS`、`GalaxyTransformer` |
+| `galaxy_etching.py` | セルへの集計、穴の配置、画像の作成 | `EtchingSettings`、`EtchingBuilder`、`gray_pixels`、`dither_pixels` |
 | `plate_writer.py` | 用紙の配置とSVG・PDFの書き出し（穴はベクトル、画像は画素） | `PlateWriterSVG`、`PlateWriterPDF` |
 | `models.py` / `mathvector.py` | 天球・原板上の座標、ICRSと銀河座標の変換、ベクトル演算 | `SpherePosition`、`PlatePosition`、`MathVector` |
-| `config.py` | プロパティファイルの読み込み、出力先の決定 | `load_properties`、`output_directory` |
+| `config.py` | プロパティファイルの読み込み、設定の接頭辞、出力先の決定 | `load_properties`、`etching_prefix`、`output_directory` |
 
 ## テスト
 
@@ -210,5 +215,6 @@ docs/                      ドキュメント
 | テスト（`tests/`） | 対象 |
 |---|---|
 | `test_galaxy_transformer.py` | 座標変換、投影と逆投影、原板の書き出し |
-| `test_gaia_etching.py` | 集計、天の川強調、端のフェード、穴と画像の作成、列と行の配置、原板の選択、Gaiaキャッシュ、コマンド、同梱の設定 |
+| `test_sky_light.py` | 目で見た明るさ、拡散光、背景の差し引き、端のフェード、境目での明るさのつながり |
+| `test_gaia_etching.py` | 集計、原板の重なり、穴と画像の作成、列の配置、原板の選択、Gaiaの取得とキャッシュ、コマンド、同梱の設定 |
 | `test_integration.py` | 別プロセスで実行したコマンド（設定ファイル基準の入出力、`--help`、不正なオプション） |
