@@ -79,7 +79,7 @@ python3 -m venv .venv
 | **設定ファイル** | [`gaia-etch.properties`](gaia-etch.properties) | [`gaia-ohp.properties`](gaia-ohp.properties) |
 | **出力形式** | SVG・PDF | SVG・PDF |
 
-階調と点描の違いや、明るさの配分の違いを1枚の試し刷りで比べるときは、`gingaforge gaia-ohp -f gaia-ohp-test.properties` を使います。
+明るさの配分の違いを1枚の試し刷りで比べるときは、`gingaforge gaia-ohp -f gaia-ohp-test.properties` を使います。
 `gaia-ohp` の描き方は `galaxy.ohp.render` で切り替えます。
 
 ![同じ領域を gray、dither、holes で描いた比較](docs/images/render-modes.png)

@@ -53,7 +53,7 @@ flowchart TD
 | `gaia-ohp` | OHPフィルム印刷 | `gaia-ohp.properties` | `output/gaia-ohp/inverted/gaia-ohp.pdf`・`gaia-ohp-*.svg` |
 
 `gingaforge gaia-ohp` は `gingaforge gaia-etch -f gaia-ohp.properties` と同じです。
-描き方や明るさの配分の違いを1枚の試し刷りで比べるときは、`gingaforge gaia-ohp -f gaia-ohp-test.properties` を使います（[ドームでの合わせ方](gaia.md#ドームでの合わせ方)）。
+明るさの配分の違いを1枚の試し刷りで比べるときは、`gingaforge gaia-ohp -f gaia-ohp-test.properties` を使います（[ドームでの合わせ方](gaia.md#ドームでの合わせ方)）。
 `gingaforge` コマンドは `python -m gingaforge` でも実行できます。
 
 同梱の設定の主な違いは次のとおりです。
@@ -66,7 +66,7 @@ flowchart TD
 | 明るさの測り方 `band` | scotopic（暗所視） | v（V帯） |
 | 拡散光 `diffuse-fraction` | 0.3 | 0（足さない） |
 | 背景を引く量 `background-subtract` | 0（引かない） | 1（天の川の外側が黒） |
-| 細かい構造 `structure-scale-deg` | 0（全部の星の光のまま） | 4度 |
+| 細かい構造 `structure-scale-deg` | 0（全部の星の光のまま） | 8度 |
 | 端のフェード `fade.*` | なし | 銀経15度・銀緯5度 |
 | 原板の距離 `plate-distance` | 50 mm | 400 mm |
 | レンズの焦点距離 `focal-length` | 19 mm | 30 mm |

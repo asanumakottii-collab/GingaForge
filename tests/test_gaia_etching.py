@@ -1030,13 +1030,12 @@ class BundledConfigTests(unittest.TestCase):
         from gingaforge.config import PROJECT_ROOT, load_properties
         from gingaforge.gaia_etch import (_column_headings, _column_properties, _init_galaxy_transformer,
                                           _init_plate_writer, _plate_order)
-        ohp = LightSettings("v", 0., 1., 15., 5., 4.)
+        ohp = LightSettings("v", 0., 1., 15., 5., 8.)
         expected = {
             "gaia-etch.properties": [("holes", .05, LightSettings("scotopic", .3))],
             "gaia-ohp.properties": [("gray", .7, ohp)] * 3,
             # どの列も背景を引く。ドームに一様な光は足さないので、天の川の外側が明るくなる版は入れない。
-            "gaia-ohp-test.properties": [("gray", .7, ohp), ("gray", .7, replace(ohp, structure_scale_deg=40.)),
-                                         ("dither", .7, ohp)],
+            "gaia-ohp-test.properties": [("gray", .7, replace(ohp, structure_scale_deg=scale)) for scale in (4., 8., 40.)],
         }
         orders = {"gaia-etch.properties": [(0, 1), (0, 0)]}
         for name, columns in expected.items():
