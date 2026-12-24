@@ -1,7 +1,7 @@
 # Copyright (C) 2026 東京大学地文研究会天文部; GPL-2.0-or-later
-"""Gaia DR4の光量からエッチング・OHP印刷用の天の川原板を生成する。既定でSVGとPDFの両方を出力する。
+"""Gaia DR4の光量からOHP印刷用の天の川原板を生成する。既定でSVGとPDFの両方を出力する。
 
-``render`` で、円形の穴（holes）か、開口率の階調（gray）・点描（dither）の画像かを選ぶ。
+``render`` で、開口率の階調（gray）か点描（dither）の画像かを選ぶ。
 ``plate.select`` の原板を、各列に上から順に並べる。``column.count`` を2以上にすると、
 列ごとに設定を変えた原板一式を用紙に左から並べる。
 """
@@ -13,8 +13,8 @@ import sys
 
 from .config import PROJECT_ROOT, load_properties, output_directory, positive_number
 from .gaia_catalog import GaiaSettings, download_gaia, load_sky
-from .galaxy_etching import EtchingBuilder, EtchingSettings
 from .galaxy_geometry import REGIONS, SKY_ORDER, GalaxyTransformer
+from .galaxy_plate import PlateBuilder, PlateSettings
 from .plate_writer import PlateWriterPDF, PlateWriterSVG
 from .sky_light import CHECK_REGIONS, LightSettings, finish_light, mean_brightness, surface_magnitude
 
@@ -39,9 +39,8 @@ _REMOVED_KEYS = {
     "plate.column": "原板は各列に1枚ずつ縦に並べます。plate.select の順と plate.per-column で配置してください。",
     "plate.row": "1列に縦に並べる枚数は plate.per-column で指定してください。",
     "row.count": "同じ原板の並びを繰り返すには plate.repeat を使ってください。",
-    **{f"{prefix}.milky-way{name}": f"背景を引く量を {prefix}.background-subtract で指定してください"
-                                    "（1で天の川の外側が黒、0で引かない）。"
-       for prefix in ("galaxy.etch", "galaxy.ohp")
+    **{f"galaxy.ohp.milky-way{name}": "背景を引く量を galaxy.ohp.background-subtract で指定してください"
+                                      "（1で天の川の外側が黒、0で引かない）。"
        for name in ("", ".black-percentile", ".anchor-percentile", ".gamma", ".smoothing-mm")},
 }
 
@@ -50,6 +49,10 @@ def _check_removed_keys(props):
     for key, hint in _REMOVED_KEYS.items():
         if key in props:
             raise ValueError(f"{key} は廃止しました。{hint}")
+    # 名前の違う設定が黙って無視され、既定値の原板ができないように。
+    for key in props:
+        if key.startswith("galaxy.") and not key.startswith(("galaxy.gaia.", "galaxy.ohp.")):
+            raise ValueError(f"{key} は使えません。galaxy.* の設定は、galaxy.gaia.* か galaxy.ohp.* で書いてください。")
 
 
 def _plate_order(props):
@@ -82,7 +85,7 @@ def _init_plate_writer(props, config_path, pdf=False, column_headings=((),), mir
     # plate.frame-diameter は円形枠の直径。0 または省略時は自動計算。
     frame_diameter = positive_number(props, "plate.frame-diameter", 0., allow_zero=True)
     invert_color = props.get("color.invert", "no").strip().lower() in {"y", "yes", "true"}
-    # output/<設定ファイル名>/ の下で、白地に黒穴（normal）と黒地に白穴（inverted）を分ける。
+    # output/<設定ファイル名>/ の下で、白地に黒（normal）と黒地に白（inverted）を分ける。
     output_dir = output_directory(config_path, "inverted" if invert_color else "normal")
     args = (frame_diameter / 2, f"{Path(config_path).stem}-", invert_color, output_dir, _plate_order(props),
             column_headings, _count(props, "plate.per-column", 0, 0), _count(props, "plate.repeat", 1, 1))
@@ -146,11 +149,11 @@ def _print_visibility(light, builder, gaia, band):
               + ("     -" if open_fraction is None else f"{open_fraction:6.0%}") + f"  {name}")
 
 
-def _build_column(gaia, light_settings, light, etching, transformer, frame_radius, plates):
-    """1列分の原板一式の穴・画像を作り、``(穴, 穴の半径, 画像)`` を返します。使わない方は空です。"""
-    print(f"平らな原板への投影: ドーム半径 {transformer.sphere / etching.scale:g} mm / "
-          f"原板距離 {transformer.plate / etching.scale:g} mm / "
-          f"焦点距離 {transformer.focus / etching.scale:g} mm / 倍率 {etching.scale:g}")
+def _build_column(gaia, light_settings, light, settings, transformer, frame_radius, plates):
+    """1列分の原板一式の画像を作って返します。"""
+    print(f"平らな原板への投影: ドーム半径 {transformer.sphere / settings.scale:g} mm / "
+          f"原板距離 {transformer.plate / settings.scale:g} mm / "
+          f"焦点距離 {transformer.focus / settings.scale:g} mm / 倍率 {settings.scale:g}")
     lens = [transformer.lens_distance(*unit) for unit in plates]
     print(f"原板とレンズの距離（出力上）: {min(lens):.4f}〜{max(lens):.4f} mm")
     if light.black_level:
@@ -159,40 +162,26 @@ def _build_column(gaia, light_settings, light, etching, transformer, frame_radiu
     if light_settings.structure_scale_deg:
         print(f"細かい構造: {light_settings.structure_scale_deg:g}度より細かい明暗を、G={gaia.structure:g}より暗い星の光から取ります。",
               flush=True)
-    builder = EtchingBuilder(transformer, etching, frame_radius, plates)
+    builder = PlateBuilder(transformer, settings, frame_radius, plates)
     for sky_bin in light.bins():
         builder.add_bin(*sky_bin)
     if not builder.cells:
         raise ValueError("選んだ原板に写す光がありません。Gaiaの入力と plate.select を確認してください。")
-    if etching.render == "holes":
-        print(f"最終穴径 {etching.min_diameter_mm:g} mm、金属幅 {etching.min_web_mm:g} mm の穴を配置しています。",
-              flush=True)
-        holes, plates = builder.build()
-        images = []
-    else:
-        kind = "階調" if etching.render == "gray" else "点描（誤差拡散）"
-        print(f"開口率を {etching.raster_dpi:g} dpi の{kind}の画像にしています。", flush=True)
-        images, plates = builder.build_raster()
-        holes = ()
-    if etching.render == "holes" and not len(holes):
-        raise ValueError("出力できる穴がありません。光量倍率・最小穴径・用紙配置を確認してください。")
-    if etching.render != "holes" and not any(pixels.any() for _, _, pixels, *_ in images):
+    kind = "階調" if settings.render == "gray" else "点描（誤差拡散）"
+    print(f"開口率を {settings.raster_dpi:g} dpi の{kind}の画像にしています。", flush=True)
+    images, plates = builder.build_raster()
+    if not any(pixels.any() for _, _, pixels, *_ in images):
         raise ValueError("出力できる光がありません。光量倍率・用紙配置を確認してください。")
     for item in plates:
         requested = item["requested_area_mm2"]
         loss = item["capacity_loss_area_mm2"] / requested if requested else 0.
-        # 画像では、開口率50%を超えると少しずつ頭打ちにするので、つぶれるほど明るくなったときだけ注意を出す。
-        if etching.render == "holes":
-            print(f"{item['plate']}: {item['holes']:,}穴、容量不足の光量 {loss:.2%}")
-            crushed = loss > .01
-        else:
-            print(f"{item['plate']}: 最大開口率 {item['max_open_fraction']:.0%}、"
-                  f"開口面積 {item['open_area_mm2']:.2f} mm²、頭打ちで減った光量 {loss:.2%}")
-            crushed = item["max_open_fraction"] > .99
-        if crushed:
-            print("  注意: 濃淡が飽和しています。flux-gain（galaxy.etch.* / galaxy.ohp.*）を下げるか、加工条件・集計セルを見直してください。")
+        print(f"{item['plate']}: 最大開口率 {item['max_open_fraction']:.0%}、"
+              f"開口面積 {item['open_area_mm2']:.2f} mm²、頭打ちで減った光量 {loss:.2%}")
+        # 開口率50%を超えると少しずつ頭打ちにするので、つぶれるほど明るくなったときだけ注意を出す。
+        if item["max_open_fraction"] > .99:
+            print("  注意: 濃淡が飽和しています。galaxy.ohp.flux-gain を下げるか、集計セルを見直してください。")
     _print_visibility(light, builder, gaia, light_settings.band)
-    return holes, builder.radius, images
+    return images
 
 
 def generate(config_path, formats=("svg", "pdf"), download=False):
@@ -211,7 +200,7 @@ def generate(config_path, formats=("svg", "pdf"), download=False):
     for number, (change, column_props) in enumerate(_column_properties(props), 1):
         try:
             columns.append((change, GaiaSettings.from_properties(column_props, directory),
-                            LightSettings.from_properties(column_props), EtchingSettings.from_properties(column_props),
+                            LightSettings.from_properties(column_props), PlateSettings.from_properties(column_props),
                             _init_galaxy_transformer(column_props)))
         except ValueError as exc:
             raise ValueError(f"列{number}: {exc}" if change else str(exc)) from exc
@@ -229,7 +218,7 @@ def generate(config_path, formats=("svg", "pdf"), download=False):
     writers = [_init_plate_writer(props, config_path, fmt == "pdf", headings, fmt == "pdf-mirrored")
                for fmt in formats]
     skies, lights, results = {}, {}, {}
-    for number, (change, gaia, light_settings, etching, transformer) in enumerate(columns, 1):
+    for number, (change, gaia, light_settings, settings, transformer) in enumerate(columns, 1):
         if len(columns) > 1:
             print(f"列{number}: {', '.join(f'{k} = {v}' for k, v in change.items()) or '変更なし'}", flush=True)
         # 設定が同じ列は、1回だけ計算して使い回す。
@@ -242,24 +231,21 @@ def generate(config_path, formats=("svg", "pdf"), download=False):
             skies[gaia] = load_sky(gaia)
         if (gaia, light_settings) not in lights:
             lights[gaia, light_settings] = finish_light(skies[gaia], light_settings)
-        results[key] = _build_column(gaia, light_settings, lights[gaia, light_settings], etching, transformer,
+        results[key] = _build_column(gaia, light_settings, lights[gaia, light_settings], settings, transformer,
                                      writers[0].r, plates)
     for writer in writers:
         with writer:
             writer.write_frames()
             for column, (change, *_) in enumerate(columns):
-                holes, radius, images = results[tuple(sorted(change.items()))]
-                for dir_, index, x, y in holes:
-                    writer.write_hole(dir_, index, x, y, radius, column)
-                for dir_, index, *image in images:
+                for dir_, index, *image in results[tuple(sorted(change.items()))]:
                     writer.write_image(dir_, index, *image, column)
     print("生成完了 d(￣ ￣) ｳｪ~ｲ")
     return writers[0].output_dir
 
 
-def main(argv=None, config="gaia-etch.properties", prog=None):
-    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
-    parser.add_argument("-f", "--config", type=Path, default=PROJECT_ROOT / config)
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="gingaforge gaia-ohp", description=__doc__)
+    parser.add_argument("-f", "--config", type=Path, default=PROJECT_ROOT / "gaia-ohp.properties")
     output_format = parser.add_mutually_exclusive_group()
     output_format.add_argument("-SVG", "-svg", "--svg", dest="formats", action="store_const", const=("svg",),
                                help="SVGのみ出力")

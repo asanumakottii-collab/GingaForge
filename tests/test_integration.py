@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.test_gaia_etching import write_cache
+from tests.test_gaia_ohp import write_cache
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,7 +24,7 @@ class IntegrationTests(unittest.TestCase):
             write_cache(configs / 'cache', [(30.05, .05, .01, 1)])
             config = configs / 'custom.properties'
             config.write_text('galaxy.gaia.input=cache\nplate.frame-diameter=60\ncolor.invert=y\n')
-            result = self.run_command('gaia-etch', '--pdf', '-f', str(config), cwd=root)
+            result = self.run_command('gaia-ohp', '--pdf', '-f', str(config), cwd=root)
             self.assertEqual(0, result.returncode, result.stderr)
             output = configs / 'output/custom/inverted'
             self.assertFalse((root / 'output').exists())
@@ -33,11 +33,11 @@ class IntegrationTests(unittest.TestCase):
 
     def test_cli_help_and_invalid_options(self):
         with tempfile.TemporaryDirectory() as directory:
-            for args in (('--help',), ('gaia-etch', '--help'), ('gaia-ohp', '--help')):
+            for args in (('--help',), ('gaia-ohp', '--help')):
                 result = self.run_command(*args, cwd=directory)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertIn('usage:', result.stdout)
-            for args in (('legacy',), ('ohp',), ('mellinger-ohp',), ('install-starnet',), ('gaia-etch', '--unknown'), ('gaia-etch', '-f'), ('gaia-ohp', '--unknown'), ('gaia-etch', '-svg', '-pdf')):
+            for args in (('legacy',), ('ohp',), ('mellinger-ohp',), ('install-starnet',), ('gaia-etch',), ('gaia-ohp', '--unknown'), ('gaia-ohp', '-f'), ('gaia-ohp', '-svg', '-pdf')):
                 self.assertEqual(2, self.run_command(*args, cwd=directory).returncode)
 
 

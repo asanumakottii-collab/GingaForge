@@ -19,8 +19,8 @@ from gingaforge import gaia_catalog
 from gingaforge.gaia_catalog import (BLOCK_LEVEL, COLOR_WEIGHTS, CSV_COLUMNS, FLUX_COLUMNS, SMALLEST_BLOCK_LEVEL, GaiaSettings,
                                      build_query, download_gaia, file_sha256, load_sky, sky_blocks, _request, _TimeLimitExceeded,
                                      _votable_to_csv)
-from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings, dither_pixels, soft_limit
-from gingaforge.gaia_etch import GalaxyTransformer, main
+from gingaforge.gaia_ohp import GalaxyTransformer, main
+from gingaforge.galaxy_plate import PlateBuilder, PlateSettings, dither_pixels, soft_limit
 from gingaforge.healpix import block_number, source_id_range
 from gingaforge.models import SpherePosition
 from gingaforge.sky_light import CHECK_REGIONS, LightSettings, finish_light, _solid_angle
@@ -74,10 +74,10 @@ def whole_sky(brightness):
             for lon in np.arange(320.5, 480.).tolist() for lat in range(40)]
 
 
-class EtchingTests(unittest.TestCase):
+class PlateTests(unittest.TestCase):
     def setUp(self):
         self.t = GalaxyTransformer(.1, 6500., 0., 0., 50., 19.)
-        self.settings = EtchingSettings()
+        self.settings = PlateSettings()
 
     def test_inverse_projection_with_offset(self):
         for horizontal, vertical in ((0., 0.), (355., 200.)):
@@ -91,92 +91,61 @@ class EtchingTests(unittest.TestCase):
                     self.assertAlmostEqual(0., (actual_l - lon + 180) % 360 - 180, places=9)
                     self.assertAlmostEqual(lat, actual_b, places=9)
 
-    def test_sixteen_faint_stars_combine_to_one_manufacturable_hole(self):
-        builder = EtchingBuilder(self.t, self.settings, 69.25)
-        # 基準穴の面積の1/100が最小穴。さらに1/16の星を16個。
-        for _ in range(16):
-            builder.add_sample(position(60.01, .01), .01 / 16)
-        holes, plates = builder.build()
-        self.assertEqual(1, len(holes))
-        self.assertAlmostEqual(.02, 2 * builder.radius)
-        self.assertEqual([1, 0, 0, 0], [p["holes"] for p in plates])
-
-    def test_flux_sum_and_spacing_across_adjacent_cells(self):
-        builder = EtchingBuilder(self.t, self.settings, 69.25)
-        for ix in range(-2, 3):
-            for iy in range(-2, 3):
-                sp = self.t.inverse_transform_unit((ix + .5) * builder.cell,
-                                                   (iy + .5) * builder.cell, 0, 0)
-                builder.add_sample(sp, .023)
-        holes, plates = builder.build()
-        self.assertEqual(58, len(holes))  # 25 * 2.3 最小穴相当を四捨五入
-        points = [(x, y) for _, _, x, y in holes]
-        for i, first in enumerate(points):
-            for second in points[i + 1:]:
-                distance = math.hypot(first[0] - second[0], first[1] - second[1])
-                self.assertGreaterEqual(distance - 2 * builder.radius + 1e-12, .02)
-        self.assertAlmostEqual(0., plates[0]["capacity_loss_area_mm2"])
-
-    def test_saturation_is_reported_and_not_spilled_to_dark_cells(self):
-        builder = EtchingBuilder(self.t, self.settings, 69.25)
-        builder.add_sample(position(60.01, .01), 100.)
-        holes, plates = builder.build()
-        self.assertEqual(25, len(holes))
-        self.assertGreater(plates[0]["capacity_loss_area_mm2"], 0)
-        self.assertEqual(1, len({(math.floor(x / builder.cell), math.floor(y / builder.cell))
-                                 for _, _, x, y in holes}))
-
-    def test_determinism_and_parameter_changes(self):
-        def run(props):
-            settings = EtchingSettings.from_properties(props)
-            builder = EtchingBuilder(self.t, settings, 69.25)
-            builder.add_sample(position(60.01, .01), .2)
-            return builder, list(builder.build()[0])
-        _, first = run({})
-        _, second = run({})
-        self.assertEqual(first, second)
-        builder, wider = run({"galaxy.etch.min-hole-diameter-mm": ".04"})
-        self.assertEqual(5, len(wider))
-        self.assertTrue(math.isclose(builder.radius, .02))
-
     def test_final_dimensions_follow_scale(self):
-        settings = EtchingSettings.from_properties({"scale": "2"})
-        builder = EtchingBuilder(GalaxyTransformer(.2, 13000., 0., 0., 100., 38.), settings, 69.25)
-        builder.add_sample(position(60.01, .01), .1)
-        holes, _ = builder.build()
-        self.assertEqual(10, len(holes))
-        self.assertTrue(math.isclose(builder.radius / settings.scale, .01))
-        self.assertAlmostEqual(.08, builder.pitch)  # (穴径 + 金属幅) * scale
+        def run(scale):
+            settings = PlateSettings.from_properties({"scale": str(scale)})
+            transformer = GalaxyTransformer(.1 * scale, 6500. * scale, 0., 0., 50. * scale, 19. * scale)
+            builder = PlateBuilder(transformer, settings, 69.25)
+            builder.add_sample(position(60.01, .01), .1)
+            return builder, builder.build_raster()[1][0]
+        (plain, small), (doubled, large) = run(1), run(2)
+        self.assertAlmostEqual(.2, plain.cell)
+        self.assertAlmostEqual(.4, doubled.cell)  # セル幅 * scale
+        # 面積はすべて4倍になり、開口率は変わらない。
+        self.assertAlmostEqual(4., large["requested_area_mm2"] / small["requested_area_mm2"])
+        self.assertAlmostEqual(small["max_open_fraction"], large["max_open_fraction"])
 
     def test_outside_regions_and_physical_frame(self):
-        builder = EtchingBuilder(self.t, self.settings, .1)
+        builder = PlateBuilder(self.t, self.settings, .1)
         builder.add_sample(position(150.), 1.)
         builder.add_sample(position(60., 21.), 1.)
         builder.add_sample(position(60., 10.), 1.)
-        builder.add_sample(position(60.01, .01), .1)
-        holes, plates = builder.build()
+        builder.add_sample(position(60.01, .01), 1.)
         self.assertEqual({(0, 0)}, {key[:2] for key in builder.cells})
-        self.assertGreater(plates[0]["capacity_loss_area_mm2"], 0)
-        self.assertTrue(all(max(abs(x), abs(y)) + builder.radius + .02 <= .1 for _, _, x, y in holes))
+        images, _ = builder.build_raster()
+        self.assertEqual([(0, 0)], [image[:2] for image in images])
+        distances = self.lit_distances(images[0])
+        self.assertGreater(len(distances), 0)
+        self.assertLessEqual(distances.max(), .1)
 
-    def test_circular_frame_keeps_holes_inside_circle(self):
-        # 直径10 mmの円。外接正方形の角に当たる光も足すが、円の外には穴を置かない。
-        builder = EtchingBuilder(self.t, self.settings, 5.)
-        for lon in range(55, 66):
-            for lat in range(-5, 6):
-                builder.add_sample(position(lon + .01, lat + .01), 1.)
-        holes = list(builder.build()[0])
-        margin = builder.radius + .02
-        self.assertTrue(holes)
-        self.assertTrue(all(math.hypot(x, y) + margin <= 5. for _, _, x, y in holes))
+    @staticmethod
+    def lit_distances(image):
+        """画像の光のある画素の、原板中心からの距離（mm）。"""
+        _, _, pixels, left, top, width, height = image
+        rows, cols = np.nonzero(pixels)
+        return np.hypot(left + (cols + .5) * width / pixels.shape[1], top + (rows + .5) * height / pixels.shape[0])
 
-    def test_four_units_do_not_share_rounding_or_flux(self):
-        builder = EtchingBuilder(self.t, self.settings, 69.25)
-        for lon in (20.01, 60.01, 100.01, 340.01):
-            builder.add_sample(position(lon, .01), .006)
-        holes, plates = builder.build()
-        self.assertEqual(4, len(holes))
-        self.assertEqual([1] * 4, [p["holes"] for p in plates])
+    def test_circular_frame_keeps_light_inside_circle(self):
+        # 直径7 mmの円。外接正方形の角に当たる光も足すが、円の外は光を通さない。
+        images = {}
+        for radius in (3.5, 69.25):
+            builder = PlateBuilder(self.t, self.settings, radius)
+            builder.add_bin(50., 70., -10., 10., 100.)
+            images[radius] = self.lit_distances(builder.build_raster()[0][0])
+        self.assertGreater(images[69.25].max(), 4.5)
+        self.assertGreater(images[3.5].max(), 3.4)
+        self.assertLessEqual(images[3.5].max(), 3.5)
+
+    def test_four_units_do_not_share_flux(self):
+        builder = PlateBuilder(self.t, self.settings, 69.25)
+        fluxes = {(1, 0): .006, (0, 0): .012, (0, 1): .018, (1, 1): .024}
+        for lon, flux in zip((20.01, 60.01, 100.01, 340.01), fluxes.values()):
+            builder.add_sample(position(lon, .01), flux)
+        images, plates = builder.build_raster()
+        self.assertEqual(["N0", "N1", "S0", "S1"], [plate["plate"] for plate in plates])
+        self.assertEqual([(0, 0), (0, 1), (1, 0), (1, 1)], [image[:2] for image in images])
+        for image, plate in zip(images, plates):
+            self.assertAlmostEqual(fluxes[image[:2]] * builder.reference_area, plate["requested_area_mm2"])
 
     @staticmethod
     def uniform_sky(builders, lon, lat, add_point=None):
@@ -216,9 +185,9 @@ class EtchingTests(unittest.TestCase):
     def test_uniform_sky_bins_fill_cells_without_moire(self):
         # 0.1度のビンは原板上で約0.087 mm。0.4 mmのセルには4個または5個ずつ入るので、
         # ビンの中心1点に光量を置くと、一様な空でも隣のセルと5/4倍違う縞ができる。
-        settings = EtchingSettings(cell_mm=.4)
-        area = EtchingBuilder(lens_at_projector(), settings, 69.25)
-        point = EtchingBuilder(lens_at_projector(), settings, 69.25)
+        settings = PlateSettings(cell_mm=.4)
+        area = PlateBuilder(lens_at_projector(), settings, 69.25)
+        point = PlateBuilder(lens_at_projector(), settings, 69.25)
         count = self.uniform_sky((area, point), 50., -3., add_point=point)
         self.assertAlmostEqual(1., sum(area.cells.values()) / (count * area.reference_area), places=12)
         self.assertAlmostEqual(.25, self.largest_step_between_neighbours(point.cells), places=9)
@@ -230,8 +199,8 @@ class EtchingTests(unittest.TestCase):
 
     def test_uniform_sky_bins_with_projector_offset(self):
         transformer = lens_at_projector(355., 200.)
-        area = EtchingBuilder(transformer, EtchingSettings(cell_mm=.4), 69.25)
-        point = EtchingBuilder(transformer, EtchingSettings(cell_mm=.4), 69.25)
+        area = PlateBuilder(transformer, PlateSettings(cell_mm=.4), 69.25)
+        point = PlateBuilder(transformer, PlateSettings(cell_mm=.4), 69.25)
         count = self.uniform_sky((area, point), 90., 10., add_point=point)
         self.assertEqual({(0, 1)}, {key[:2] for key in area.cells})
         self.assertAlmostEqual(1., sum(area.cells.values()) / (count * area.reference_area), places=12)
@@ -239,7 +208,7 @@ class EtchingTests(unittest.TestCase):
         self.assertLess(self.largest_step_between_neighbours(self.per_solid_angle(area)), .005)
 
     def test_bin_is_split_by_overlap_area(self):
-        builder = EtchingBuilder(lens_at_projector(), EtchingSettings(cell_mm=.4), 69.25)
+        builder = PlateBuilder(lens_at_projector(), PlateSettings(cell_mm=.4), 69.25)
         # 原板中心（セルの角）をまたぐビン。レンズ中心がドーム中心なら、平らな原板では
         # x = L tan b / cos(l - 60度)、y = -L tan(l - 60度)。ビンの像は各辺の両端の平均の長方形とみなす。
         builder.add_bin(59.96, 60.06, -.04, .06, 1.)
@@ -253,7 +222,7 @@ class EtchingTests(unittest.TestCase):
             self.assertAlmostEqual(fraction, builder.cells[key] / builder.reference_area, places=9)
 
     def test_bins_outside_regions_degenerate_and_invalid(self):
-        builder = EtchingBuilder(self.t, self.settings, 69.25)
+        builder = PlateBuilder(self.t, self.settings, 69.25)
         builder.add_bin(150., 150.1, 0., .1, 1.)
         builder.add_bin(60., 60.1, 20.5, 20.6, 1.)
         self.assertEqual({}, dict(builder.cells))
@@ -264,25 +233,13 @@ class EtchingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             builder.add_bin(60., 60.1, 0., .1, -1.)
 
-    def test_invalid_manufacturing_settings_fail(self):
-        for key, value in (("galaxy.etch.min-hole-diameter-mm", "0"),
-                           ("galaxy.etch.min-web-mm", "-1"),
-                           ("galaxy.etch.flux-gain", "nan"),
-                           ("scale", "inf"), ("galaxy.etch.seed", "1.2"),
-                           ("galaxy.etch.cell-size-mm", ".01"),
-                           ("galaxy.etch.overlap-deg", "-1"),
-                           ("galaxy.etch.overlap-deg", "21")):
-            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                EtchingSettings.from_properties({key: value})
-
-    def test_ohp_prefix_is_same_settings_as_etch_prefix(self):
-        etch = EtchingSettings.from_properties({"galaxy.etch.cell-size-mm": ".4", "galaxy.etch.overlap-deg": "2"})
-        ohp = EtchingSettings.from_properties({"galaxy.ohp.cell-size-mm": ".4", "galaxy.ohp.overlap-deg": "2"})
-        self.assertEqual(etch, ohp)
-        with self.assertRaisesRegex(ValueError, "galaxy.ohp.seed"):
-            EtchingSettings.from_properties({"galaxy.ohp.seed": "1.2"})
-        with self.assertRaisesRegex(ValueError, "どちらか一方"):
-            EtchingSettings.from_properties({"galaxy.etch.seed": "1", "galaxy.ohp.seed": "2"})
+    def test_invalid_plate_settings_fail(self):
+        for key, value in (("galaxy.ohp.flux-gain", "nan"), ("scale", "inf"),
+                           ("galaxy.ohp.cell-size-mm", "0"),
+                           ("galaxy.ohp.overlap-deg", "-1"),
+                           ("galaxy.ohp.overlap-deg", "21")):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                PlateSettings.from_properties({key: value})
 
     def test_overlap_weights_cross_over_smoothly_and_sum_to_one(self):
         units = lambda lon, overlap: self.t.units_of_galactic(lon, 3., overlap)
@@ -308,9 +265,9 @@ class EtchingTests(unittest.TestCase):
         self.assertEqual([((1, 1), 1.)], units(320.1, 4.))
 
     def test_overlap_shares_light_between_two_plates(self):
-        settings = EtchingSettings(cell_mm=.4, flux_gain=.5, overlap_deg=4.)
-        builder = EtchingBuilder(self.t, settings, 69.25)
-        plain = EtchingBuilder(self.t, EtchingSettings(cell_mm=.4, flux_gain=.5), 69.25)
+        settings = PlateSettings(cell_mm=.1, flux_gain=.5, overlap_deg=4.)
+        builder = PlateBuilder(self.t, settings, 69.25)
+        plain = PlateBuilder(self.t, PlateSettings(cell_mm=.1, flux_gain=.5), 69.25)
         for lon in np.arange(34., 46., .5):
             for lat in np.arange(-3., 3., .5):
                 for target in (builder, plain):
@@ -320,16 +277,16 @@ class EtchingTests(unittest.TestCase):
         # 光量の合計は変わらず、両方の原板が境目の向こう側まで写す。
         self.assertAlmostEqual(sum(totals[1].values()), sum(totals[0].values()))
         self.assertAlmostEqual(totals[0][0, 0], totals[0][1, 0], places=9)
-        for unit, beyond, inside in (((1, 0), 41.75, 38.), ((0, 0), 38.25, 42.)):
-            edge, limit, start = (self.t.transform_unit(position(lon), *unit).ymm for lon in (40., beyond, inside))
-            holes = [y for dir_, index, x, y in builder.build()[0] if (dir_, index) == unit]
-            past = [y for y in holes if (y - edge) * (limit - edge) > 0]
-            self.assertGreater(len(past), 10)
-            self.assertTrue(all(abs(y - edge) < abs(limit - edge) * 1.2 for y in past))
-            self.assertFalse([y for dir_, index, x, y in plain.build()[0]
-                              if (dir_, index) == unit and (y - edge) * (limit - edge) > 0])
+        for unit, beyond in (((1, 0), 41.75), ((0, 0), 38.25)):
+            edge, limit = (self.t.transform_unit(position(lon), *unit).ymm for lon in (40., beyond))
+            # 光のあるセルの中心が、境目からどれだけ向こう側（mm）にあるか。境目をまたぐセルは半セルまで出る。
+            past, plain_past = ([((iy + .5) * found.cell - edge) * math.copysign(1., limit - edge)
+                                 for *key, _, iy in found.cells if tuple(key) == unit] for found in (builder, plain))
+            self.assertGreater(sum(y > builder.cell for y in past), 10)
+            self.assertLess(max(past), abs(limit - edge) * 1.3)
+            self.assertLessEqual(max(plain_past), plain.cell / 2)
         # 片方の原板だけを作っても、その原板に写す光は同じ。
-        single = EtchingBuilder(self.t, settings, 69.25, {(1, 0)})
+        single = PlateBuilder(self.t, settings, 69.25, {(1, 0)})
         for lon in np.arange(34., 46., .5):
             for lat in np.arange(-3., 3., .5):
                 single.add_bin(lon, lon + .5, lat, lat + .5, .06)
@@ -338,17 +295,13 @@ class EtchingTests(unittest.TestCase):
     def faded_edge_builder(self, **settings):
         """銀経120度へ向けて15度の幅で暗くした、一様な空の N1。"""
         sky = {name: 1e-3 * _solid_angle((80, 320)) * np.ones((80, 320)) for name in FLUX_COLUMNS}
-        builder = EtchingBuilder(self.t, EtchingSettings(cell_mm=.4, flux_gain=80., **settings), 69.25, {(0, 1)})
+        builder = PlateBuilder(self.t, PlateSettings(cell_mm=.4, flux_gain=80., **settings), 69.25, {(0, 1)})
         for sky_bin in finish_light(sky, LightSettings(fade_width_deg=15.)).bins():
             builder.add_bin(*sky_bin)
         return builder
 
-    def test_fade_with_holes_and_gray_output(self):
-        edge, inner, other = (self.t.transform_unit(position(lon), 0, 1).ymm for lon in (120., 105., 80.))
-        holes, _ = self.faded_edge_builder().build()
-        self.assertGreater(len(holes), 0)
-        self.assertEqual(0, sum(1 for _, _, _, y in holes if abs(y - edge) < abs(inner - edge) * .1))
-
+    def test_fade_closes_the_edge_of_the_image(self):
+        edge, other = (self.t.transform_unit(position(lon), 0, 1).ymm for lon in (120., 80.))
         builder = self.faded_edge_builder(render="gray", raster_dpi=300.)
         images, _ = builder.build_raster()
         self.assertEqual([(0, 1)], [image[:2] for image in images])
@@ -360,24 +313,21 @@ class EtchingTests(unittest.TestCase):
         self.assertAlmostEqual(other, lit.max(), delta=2 * builder.cell)
 
     def test_render_settings(self):
-        self.assertEqual(("holes", 1200.), (self.settings.render, self.settings.raster_dpi))
-        gray = EtchingSettings.from_properties({"galaxy.ohp.render": "Gray", "galaxy.ohp.raster-dpi": "600"})
+        self.assertEqual(("gray", 1200.), (self.settings.render, self.settings.raster_dpi))
+        self.assertEqual(self.settings, PlateSettings.from_properties({}))
+        gray = PlateSettings.from_properties({"galaxy.ohp.render": "Gray", "galaxy.ohp.raster-dpi": "600"})
         self.assertEqual(("gray", 600.), (gray.render, gray.raster_dpi))
-        # 画像には穴の候補格子がないため、穴径＋金属幅（0.04 mm）より細かいセルも使える。
-        fine = {"galaxy.ohp.cell-size-mm": ".03"}
-        with self.assertRaisesRegex(ValueError, "cell-size-mm"):
-            EtchingSettings.from_properties(fine)
-        self.assertEqual(.03, EtchingSettings.from_properties({**fine, "galaxy.ohp.render": "dither"}).cell_mm)
-        builder = EtchingBuilder(self.t, EtchingSettings(cell_mm=.13, render="gray"), 69.25)
+        self.assertEqual(.03, PlateSettings.from_properties({"galaxy.ohp.cell-size-mm": ".03"}).cell_mm)
+        builder = PlateBuilder(self.t, PlateSettings(cell_mm=.13, render="gray"), 69.25)
         self.assertAlmostEqual(.13, builder.cell)
         for key, value in (("render", "stipple"), ("raster-dpi", "50"), ("raster-dpi", "4800"), ("raster-dpi", "x")):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f"galaxy.ohp.{key}"):
-                EtchingSettings.from_properties({f"galaxy.ohp.{key}": value})
+                PlateSettings.from_properties({f"galaxy.ohp.{key}": value})
 
     def raster_of_uniform_sky(self, render):
         """一様な空（銀経50〜70度、銀緯±3度）の N0 の画像と集計、内側の画素を返す。"""
         transformer = lens_at_projector()
-        builder = EtchingBuilder(transformer, EtchingSettings(cell_mm=.13, flux_gain=.1, render=render,
+        builder = PlateBuilder(transformer, PlateSettings(cell_mm=.13, flux_gain=.1, render=render,
                                                               raster_dpi=600), 69.25)
         self.uniform_sky((builder,), 50., -3.)
         images, plates = builder.build_raster()
@@ -428,20 +378,20 @@ class EtchingTests(unittest.TestCase):
         self.assertAlmostEqual(.932, float(soft_limit(1.5)), places=3)
 
     def test_mean_open_fraction_uses_the_printed_brightness(self):
-        """見え方の表の開口率は、画像では頭打ちの後の値、穴では100%で切った値。"""
-        for render, expected in (("gray", soft_limit), ("dither", soft_limit), ("holes", lambda x: min(x, 1.))):
+        """見え方の表の開口率は、頭打ちの後の値。"""
+        for render in ("gray", "dither"):
             for need in (.3, .8, 1.6):
                 with self.subTest(render=render, need=need):
-                    builder = EtchingBuilder(self.t, EtchingSettings(render=render), 69.25)
+                    builder = PlateBuilder(self.t, PlateSettings(render=render), 69.25)
                     x, y = (math.floor(value / builder.cell) for value in builder._plate_corner((0, 0), 60.05, .05))
                     builder.cells.clear()
                     for ix in range(x - 3, x + 4):
                         for iy in range(y - 3, y + 4):
                             builder.cells[0, 0, ix, iy] = need * builder.cell ** 2
-                    self.assertAlmostEqual(float(expected(need)), builder.mean_open_fraction((60., 60.1, 0., .1)))
+                    self.assertAlmostEqual(float(soft_limit(need)), builder.mean_open_fraction((60., 60.1, 0., .1)))
 
     def test_raster_saturation_is_clipped_and_not_spilled(self):
-        builder = EtchingBuilder(self.t, EtchingSettings(cell_mm=.2, render="gray", raster_dpi=600), 69.25)
+        builder = PlateBuilder(self.t, PlateSettings(cell_mm=.2, render="gray", raster_dpi=600), 69.25)
         builder.add_sample(position(60.05, .05), 1e4)
         builder.add_sample(position(61.05, .05), .01)
         images, plates = builder.build_raster()
@@ -826,10 +776,8 @@ class GaiaCommandTests(unittest.TestCase):
             pages = sorted(output.glob("*.svg"))
             self.assertEqual(1, len(pages))
             self.assertEqual(pages, sorted(output.iterdir()))
-            holes = [c for c in ET.parse(pages[0]).getroot().findall("{http://www.w3.org/2000/svg}circle")
-                     if not c.get("stroke")]
-            self.assertGreater(len(holes), 0)
-            self.assertTrue(all(math.isclose(float(c.attrib["r"][:-2]), .01) for c in holes))
+            (_, pixels), = self.svg_images(pages[0])
+            self.assertGreater(pixels.max(), 0)
 
     def test_missing_input_does_not_overwrite_existing_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -859,31 +807,32 @@ class GaiaCommandTests(unittest.TestCase):
         write_cache(directory / "gaia", [(60.05, .05, .05, 1), (340.05, .05, .05, 1)])
         config = directory / "galaxy.properties"
         config.write_text("galaxy.gaia.input=gaia\ncolor.invert=yes\nplate.frame-diameter=22\n"
-                          "galaxy.etch.flux-gain=1\n" + settings)
+                          "galaxy.ohp.flux-gain=1\n" + settings)
         return config
 
     def test_columns_side_by_side_with_changed_settings(self):
         from pypdf import PdfReader
         with tempfile.TemporaryDirectory() as directory:
-            config = self.column_config(directory, "column.count=2\ncolumn.2.galaxy.etch.flux-gain=2\n")
+            config = self.column_config(directory, "column.count=2\ncolumn.2.galaxy.ohp.flux-gain=2\n")
             with patch("sys.stdout", new_callable=StringIO) as stdout:
                 self.assertEqual(0, main(["-f", str(config)]))
-            self.assertIn("列2: galaxy.etch.flux-gain = 2", stdout.getvalue())
+            self.assertIn("列2: galaxy.ohp.flux-gain = 2", stdout.getvalue())
             output = Path(directory) / "output" / "galaxy" / "inverted"
             # 上から N1・N0・S0・S1 の1組を2列並べ、1用紙に収める。
             self.assertEqual(["galaxy-0.svg", "galaxy.pdf"], sorted(p.name for p in output.iterdir()))
             text = PdfReader(output / "galaxy.pdf").pages[0].extract_text()
-            for label in ("#1", "(no changes)", "#2", "galaxy.etch.flux-gain = 2", "N0 #1", "S1 #2"):
+            for label in ("#1", "(no changes)", "#2", "galaxy.ohp.flux-gain = 2", "N0 #1", "S1 #2"):
                 self.assertIn(label, text)
             svg = ET.parse(output / "galaxy-0.svg").getroot()
             namespace = "{http://www.w3.org/2000/svg}"
             texts = [element.text for element in svg.iter(namespace + "text")]
-            self.assertEqual(["#1", "(no changes)", "#2", "galaxy.etch.flux-gain = 2"], texts[:4])
+            self.assertEqual(["#1", "(no changes)", "#2", "galaxy.ohp.flux-gain = 2"], texts[:4])
             self.assertEqual(8, sum(" #" in t for t in texts))
-            # 左の列は x < 105 mm、右の列は x > 105 mm。光量倍率2の右の列は穴が約2倍。
-            sides = Counter(float(c.attrib["cx"][:-2]) > 105 for c in svg.iter(namespace + "circle"))
-            self.assertGreater(sides[False], 0)
-            self.assertAlmostEqual(2., sides[True] / sides[False], delta=.2)
+            # 左の列は x < 105 mm、右の列は x > 105 mm。光量倍率2の右の列は開口面積が約2倍。
+            sides = [[int(pixels.sum()) for x, pixels in self.svg_images(output / "galaxy-0.svg") if (x > 105) == right]
+                     for right in (False, True)]
+            self.assertEqual([2, 2], [len(side) for side in sides])
+            self.assertAlmostEqual(2., sum(sides[1]) / sum(sides[0]), delta=.2)
 
     def test_single_column_output_is_unchanged(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -900,7 +849,7 @@ class GaiaCommandTests(unittest.TestCase):
     def test_rows_copy_all_columns(self):
         from pypdf import PdfReader
         with tempfile.TemporaryDirectory() as directory:
-            config = self.column_config(directory, "column.count=2\ncolumn.2.galaxy.etch.flux-gain=2\nplate.repeat=2\n"
+            config = self.column_config(directory, "column.count=2\ncolumn.2.galaxy.ohp.flux-gain=2\nplate.repeat=2\n"
                                                    "plate.select=N0,N1\n")
             with patch("sys.stdout", new_callable=StringIO):
                 self.assertEqual(0, main(["-f", str(config)]))
@@ -911,20 +860,23 @@ class GaiaCommandTests(unittest.TestCase):
             namespace = "{http://www.w3.org/2000/svg}"
             texts = [element.text for element in svg.iter(namespace + "text")]
             # 見出しは用紙の上に1回。原板名は2列×2回×2枚。
-            self.assertEqual(["#1", "(no changes)", "#2", "galaxy.etch.flux-gain = 2"], texts[:4])
+            self.assertEqual(["#1", "(no changes)", "#2", "galaxy.ohp.flux-gain = 2"], texts[:4])
             self.assertEqual(sorted([f"{name} #{column}" for name in ("N0", "N1") for column in (1, 2)] * 2),
                              sorted(texts[4:]))
             # 上半分の1回目を148.5 mm下へずらすと、下半分の2回目に一致する。
-            circles = [(float(c.attrib["cx"][:-2]), float(c.attrib["cy"][:-2]), c.attrib["r"])
-                       for c in svg.iter(namespace + "circle")]
-            first = sorted((x, round(y, 6), r) for x, y, r in circles if y < 148.5)
-            second = sorted((x, round(y - 148.5, 6), r) for x, y, r in circles if y >= 148.5)
-            self.assertGreater(len(first), 4)
+            shapes = [(float(c.attrib["cx"][:-2]), float(c.attrib["cy"][:-2]), c.attrib["r"])
+                      for c in svg.iter(namespace + "circle")]
+            shapes += [(float(e.attrib["x"][:-2]), float(e.attrib["y"][:-2]), e.attrib["{http://www.w3.org/1999/xlink}href"])
+                       for e in svg.iter(namespace + "image")]
+            first = sorted((x, round(y, 6), content) for x, y, content in shapes if y < 148.5)
+            second = sorted((x, round(y - 148.5, 6), content) for x, y, content in shapes if y >= 148.5)
+            # 2列 × 2枚の枠と、光のある N0 の切り抜きの円・画像が2列分。
+            self.assertEqual(8, len(first))
             self.assertEqual(first, second)
 
     def test_rows_of_images_are_copies(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = self.column_config(directory, "galaxy.etch.render=gray\nplate.repeat=2\nplate.select=N0,S1\n")
+            config = self.column_config(directory, "galaxy.ohp.render=gray\nplate.repeat=2\nplate.select=N0,S1\n")
             with patch("sys.stdout", new_callable=StringIO):
                 self.assertEqual(0, main(["-svg", "-f", str(config)]))
             svg = Path(directory) / "output" / "galaxy" / "inverted" / "galaxy-0.svg"
@@ -952,9 +904,9 @@ class GaiaCommandTests(unittest.TestCase):
         cases = (
             ("column.count=0\n", "column.count"),
             ("column.count=two\n", "column.count"),
-            ("column.count=2\ncolumn.3.galaxy.etch.flux-gain=2\n", "1〜2"),
-            ("column.count=2\ncolumn.x.galaxy.etch.flux-gain=2\n", "列番号"),
-            ("column.count=2\ncolumn.2.galaxy.etch.flux-gian=2\n", "列の指定なし"),
+            ("column.count=2\ncolumn.3.galaxy.ohp.flux-gain=2\n", "1〜2"),
+            ("column.count=2\ncolumn.x.galaxy.ohp.flux-gain=2\n", "列番号"),
+            ("column.count=2\ncolumn.2.galaxy.ohp.flux-gian=2\n", "列の指定なし"),
             ("column.count=2\ncolumn.2.plate.frame-diameter=10\n", "全列共通"),
             ("column.count=2\ncolumn.2.color.invert=no\n", "全列共通"),
             ("column.count=2\ncolumn.2.plate.select=N0\n", "全列共通"),
@@ -970,18 +922,20 @@ class GaiaCommandTests(unittest.TestCase):
             ("plate.row=2\n", "plate.row は廃止"),
             ("plate.column=1\n", "plate.column は廃止"),
             ("row.count=2\n", "row.count は廃止"),
-            ("galaxy.etch.milky-way=yes\n", "galaxy.etch.background-subtract"),
-            ("galaxy.etch.milky-way.gamma=1\n", "galaxy.etch.milky-way.gamma は廃止"),
-            ("galaxy.etch.band=red\n", "galaxy.etch.band"),
-            ("column.count=2\ncolumn.2.galaxy.etch.flux-gain=2\ncolumn.02.galaxy.etch.flux-gain=3\n", "重複"),
-            ("column.count=2\ncolumn.2.galaxy.etch.flux-gain=-1\n", "列2: galaxy.etch.flux-gain"),
+            ("galaxy.ohp.milky-way=yes\n", "galaxy.ohp.background-subtract"),
+            ("galaxy.ohp.milky-way.gamma=1\n", "galaxy.ohp.milky-way.gamma は廃止"),
+            ("galaxy.ohp.band=red\n", "galaxy.ohp.band"),
+            ("galaxy.ohp.render=holes\n", "galaxy.ohp.render"),
+            ("galaxy.plate.flux-gain=2\n", "galaxy.plate.flux-gain は使えません"),
+            ("column.count=2\ncolumn.2.galaxy.ohp.flux-gain=2\ncolumn.02.galaxy.ohp.flux-gain=3\n", "重複"),
+            ("column.count=2\ncolumn.2.galaxy.ohp.flux-gain=-1\n", "列2: galaxy.ohp.flux-gain"),
             ("column.count=2\ngalaxy.gaia.faint-limit=17\ncolumn.2.galaxy.gaia.faint-limit=16\n",
              "galaxy.gaia.input"),
             # 原板が列の幅（210 mm ÷ 列の数）に収まらない。
             ("column.count=10\n", "plate.frame-diameter"),
             ("column.count=4\nplate.frame-diameter=60\n", "plate.frame-diameter"),
             # 原板は収まるが、列の見出しが一番上の原板名と重なる。
-            ("column.count=2\nplate.frame-diameter=60\ncolumn.2.galaxy.etch.flux-gain=2\n", "列の見出し"),
+            ("column.count=2\nplate.frame-diameter=60\ncolumn.2.galaxy.ohp.flux-gain=2\n", "列の見出し"),
         )
         for settings, message in cases:
             with (self.subTest(settings=settings), tempfile.TemporaryDirectory() as directory,
@@ -1000,30 +954,28 @@ class GaiaCommandTests(unittest.TestCase):
             found.append((float(element.attrib["x"][:-2]), np.asarray(Image.open(BytesIO(base64.b64decode(data))))))
         return found
 
-    def test_columns_mix_holes_and_images(self):
+    def test_columns_mix_gray_and_dither(self):
         from pypdf import PdfReader
         with tempfile.TemporaryDirectory() as directory:
-            config = self.column_config(directory, "galaxy.etch.render=holes\ncolumn.count=2\n"
-                                                   "column.2.galaxy.etch.render=gray\n")
+            config = self.column_config(directory, "galaxy.ohp.render=gray\ncolumn.count=2\n"
+                                                   "column.2.galaxy.ohp.render=dither\n")
             with patch("sys.stdout", new_callable=StringIO) as stdout:
                 self.assertEqual(0, main(["-mirrored", "-f", str(config)]))
             self.assertIn("1200 dpi の階調の画像", stdout.getvalue())
+            self.assertIn("1200 dpi の点描（誤差拡散）の画像", stdout.getvalue())
             output = Path(directory) / "output" / "galaxy" / "inverted"
-            svg = output / "galaxy-0.svg"
-            holes = [c for c in ET.parse(svg).getroot().iter("{http://www.w3.org/2000/svg}circle")
-                     if not c.get("stroke") and c.get("fill") == "white"]
-            self.assertGreater(len(holes), 0)
-            self.assertTrue(all(float(c.attrib["cx"][:-2]) < 105 for c in holes))
-            # 光のある N0 と S1 だけに、右の列の画像がある。黒地に白で、光の所が明るい。
-            images = self.svg_images(svg)
-            self.assertEqual(2, len(images))
-            self.assertTrue(all(x > 105 and pixels.max() > 0 and pixels.min() == 0 for x, pixels in images))
+            # 光のある N0 と S1 だけに画像がある。黒地に白で、右の列だけが 0 / 255 の点になる。
+            images = self.svg_images(output / "galaxy-0.svg")
+            self.assertEqual([False, False, True, True], sorted(x > 105 for x, _ in images))
+            for x, pixels in images:
+                self.assertEqual(x > 105, set(np.unique(pixels).tolist()) == {0, 255})
+                self.assertGreater(pixels.max(), 0)
             pages = PdfReader(output / "galaxy.pdf").pages
-            self.assertEqual([2, 2], [len(page.images) for page in pages])
+            self.assertEqual([4, 4], [len(page.images) for page in pages])
 
     def test_normal_color_images_are_black_on_white(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = self.column_config(directory, "galaxy.etch.render=dither\n")
+            config = self.column_config(directory, "galaxy.ohp.render=dither\n")
             config.write_text(config.read_text().replace("color.invert=yes", "color.invert=no"))
             with patch("sys.stdout", new_callable=StringIO):
                 self.assertEqual(0, main(["-svg", "-f", str(config)]))
@@ -1035,7 +987,7 @@ class GaiaCommandTests(unittest.TestCase):
 
     def test_selected_plates_keep_position_and_content(self):
         with tempfile.TemporaryDirectory() as directory:
-            settings = "galaxy.gaia.sky-bin-deg=1\ngalaxy.etch.background-subtract=1\ngalaxy.etch.render=gray\n"
+            settings = "galaxy.gaia.sky-bin-deg=1\ngalaxy.ohp.background-subtract=1\ngalaxy.ohp.render=gray\n"
             everything = self.column_config(Path(directory) / "all", settings)
             selected = self.column_config(Path(directory) / "selected", settings + "plate.select = N0, N1\n")
             # S1 と S0 の暗い所（小さな星雲のほか）が背景になる。S1・S0 を除いて計算すると、引く量が増えて N0 の画像が変わる。
@@ -1085,8 +1037,8 @@ class GaiaCommandTests(unittest.TestCase):
 
     def test_visibility_table_compares_sky_and_plates(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = self.column_config(directory, "galaxy.gaia.sky-bin-deg=1\ngalaxy.etch.background-subtract=1\n"
-                                                   "galaxy.etch.render=gray\nplate.select=N0,N1\n")
+            config = self.column_config(directory, "galaxy.gaia.sky-bin-deg=1\ngalaxy.ohp.background-subtract=1\n"
+                                                   "galaxy.ohp.render=gray\nplate.select=N0,N1\n")
             # 背景10、天の川50、いて座の側90（7.5等の星が1平方度あたり何個分か）。
             sky = whole_sky(lambda lon, lat: 10. if abs(lat) > 9 else 90. if lon < 20 or lon > 340 else 50.)
             write_cache(Path(directory) / "gaia", sky, GaiaSettings(Path(directory) / "gaia", sky_step=1.))
@@ -1102,8 +1054,8 @@ class GaiaCommandTests(unittest.TestCase):
 
     def test_columns_with_the_same_settings_are_computed_once(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = self.column_config(directory, "column.count=3\ncolumn.2.galaxy.etch.flux-gain=2\n"
-                                                   "galaxy.etch.render=gray\n")
+            config = self.column_config(directory, "column.count=3\ncolumn.2.galaxy.ohp.flux-gain=2\n"
+                                                   "galaxy.ohp.render=gray\n")
             with patch("sys.stdout", new_callable=StringIO) as stdout:
                 self.assertEqual(0, main(["-svg", "-f", str(config)]))
             self.assertEqual(1, stdout.getvalue().count("設定が同じ列の原板を使います"))
@@ -1139,31 +1091,29 @@ class BundledConfigTests(unittest.TestCase):
     def test_bundled_gaia_configs_are_valid(self):
         """同梱の設定ファイルが、生成の前の検査（列の設定・見出しの大きさを含む）を通る。"""
         from gingaforge.config import PROJECT_ROOT, load_properties
-        from gingaforge.gaia_etch import (_column_headings, _column_properties, _init_galaxy_transformer,
-                                          _init_plate_writer, _plate_order)
+        from gingaforge.gaia_ohp import (_column_headings, _column_properties, _init_galaxy_transformer,
+                                         _init_plate_writer, _plate_order)
         ohp = LightSettings("v", 0., 1., 15., 5., 8.)
         expected = {
-            "gaia-etch.properties": [("holes", .05, LightSettings("scotopic", .3))],
             "gaia-ohp.properties": [("gray", .7, ohp)] * 3,
             # どの列も背景を引く。ドームに一様な光は足さないので、天の川の外側が明るくなる版は入れない。
             "gaia-ohp-test.properties": [("gray", .7, replace(ohp, structure_scale_deg=scale)) for scale in (4., 8., 40.)],
         }
-        orders = {"gaia-etch.properties": [(0, 1), (0, 0)]}
         for name, columns in expected.items():
             with self.subTest(name=name):
                 path = PROJECT_ROOT / name
                 props = load_properties(path)
                 found = _column_properties(props)
-                settings = [(EtchingSettings.from_properties(column), LightSettings.from_properties(column))
+                settings = [(PlateSettings.from_properties(column), LightSettings.from_properties(column))
                             for _, column in found]
-                self.assertEqual(columns, [(etching.render, etching.flux_gain, light) for etching, light in settings])
-                self.assertEqual({0.}, {etching.overlap_deg for etching, _ in settings})
+                self.assertEqual(columns, [(plate.render, plate.flux_gain, light) for plate, light in settings])
+                self.assertEqual({0.}, {plate.overlap_deg for plate, _ in settings})
                 for _, column in found:
                     self.assertEqual(GaiaSettings(path.parent / "source" / "gaia"),
                                      GaiaSettings.from_properties(column, path.parent))
                     _init_galaxy_transformer(column)
                 _init_plate_writer(props, path, column_headings=_column_headings([change for change, _ in found]))
-                self.assertEqual(orders.get(name, [(0, 1), (0, 0), (1, 0)]), _plate_order(props))
+                self.assertEqual([(0, 1), (0, 0), (1, 0)], _plate_order(props))
 
     def test_ohp_test_print_differs_only_in_columns(self):
         """試し刷りの設定が、列ごとの指定のほかは gaia-ohp.properties と同じ。"""

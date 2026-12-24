@@ -1,24 +1,19 @@
 # Copyright (C) 2026 東京大学地文研究会天文部; GPL-2.0-or-later
-"""Gaiaの局所光量を、最小径・金属幅を満たす円形穴、または開口率の画像にする。
+"""Gaiaの局所光量を、OHP印刷用の開口率の画像（階調・点描）にする。
 
-穴は個々の恒星ではなく局所的な合計光量の標本。全穴を同じ直径にし、
-固定ピッチの候補格子の一部を選ぶことで、原板全体の最小金属幅を保証する。
-OHP印刷用の画像（階調・点描）では、セルの必要穴面積をセル面積で割った開口率を、
-プリンターの画素に合わせた解像度で描く。
+セルに必要な開口面積をセル面積で割った開口率を、プリンターの画素に合わせた解像度で描く。
 Gaiaの集計ビンの光量は、原板上でビンとセルが重なる面積に比例して分配する。
 背景の差し引きや端のフェードなどの光の仕上げは、原板へ分ける前に sky_light で済ませる。
 """
 
 from collections import defaultdict
-from array import array
 from dataclasses import dataclass
 from functools import lru_cache
 import math
-import random
 
 import numpy as np
 
-from .config import etching_prefix, positive_number
+from .config import positive_number
 from .models import SpherePosition
 
 
@@ -117,88 +112,50 @@ def dither_pixels(fraction):
     return pixels
 
 
-class _Holes:
-    """大量の穴を座標配列で保持し、``(dir, index, x, y)`` として返す。"""
-    def __init__(self):
-        self.coordinates = array("d")
-
-    def append(self, x, y, region):
-        self.coordinates.extend((x, y, region))
-
-    def __len__(self):
-        return len(self.coordinates) // 3
-
-    def __iter__(self):
-        for i in range(0, len(self.coordinates), 3):
-            x, y, region = self.coordinates[i:i + 3]
-            yield (*divmod(int(region), 2), x, y)
-
-
-RENDERS = ("holes", "gray", "dither")
+RENDERS = ("gray", "dither")
 
 
 @dataclass(frozen=True)
-class EtchingSettings:
-    min_diameter_mm: float = 0.02
-    min_web_mm: float = 0.02
+class PlateSettings:
     cell_mm: float = 0.2
     flux_gain: float = 1.
-    seed: int = 0
     scale: float = 1.
-    # 描き方。holes: 円形の穴、gray: 開口率の階調画像、dither: 開口率を誤差拡散した点の画像。
-    render: str = "holes"
+    # 描き方。gray: 開口率の階調画像、dither: 開口率を誤差拡散した点の画像。
+    render: str = "gray"
     raster_dpi: float = 1200.
     # 隣り合う原板の像をドームで重ねる銀経の幅（度）。0なら重ねない。
     overlap_deg: float = 0.
 
     @classmethod
     def from_properties(cls, props):
-        prefix = etching_prefix(props)
-        diameter = positive_number(props, f"{prefix}.min-hole-diameter-mm", .02)
-        web = positive_number(props, f"{prefix}.min-web-mm", .02)
+        prefix = "galaxy.ohp"
         cell = positive_number(props, f"{prefix}.cell-size-mm", .2)
         gain = positive_number(props, f"{prefix}.flux-gain", 1.)
         scale = positive_number(props, "scale", 1.)
-        try:
-            seed = int(props.get(f"{prefix}.seed", 0))
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"{prefix}.seed: 整数を指定してください。") from exc
-        render = props.get(f"{prefix}.render", "holes").strip().lower()
+        render = props.get(f"{prefix}.render", "gray").strip().lower()
         if render not in RENDERS:
             raise ValueError(f"{prefix}.render: {'・'.join(RENDERS)} のいずれかを指定してください。")
         dpi = positive_number(props, f"{prefix}.raster-dpi", 1200.)
         if not 72 <= dpi <= 2400:
             raise ValueError(f"{prefix}.raster-dpi: 72以上2400以下にしてください。")
-        # 穴の候補格子の制約。画像では穴を使わないため検査しない。
-        if render == "holes" and cell < diameter + web:
-            raise ValueError(f"{prefix}.cell-size-mm は最小穴径＋最小金属幅以上にしてください。")
-        if render == "holes" and cell / (diameter + web) > 100:
-            raise ValueError("1セルの候補点が多すぎます。cell-size-mm / (穴径+金属幅) <= 100 としてください。")
         overlap = positive_number(props, f"{prefix}.overlap-deg", 0., allow_zero=True)
         if overlap > 20:
             raise ValueError(f"{prefix}.overlap-deg: 20度以下にしてください。")
-        return cls(diameter, web, cell, gain, seed, scale, render, dpi, overlap)
+        return cls(cell, gain, scale, render, dpi, overlap)
 
 
-class EtchingBuilder:
+class PlateBuilder:
     def __init__(self, transformer, settings, frame_radius, plates=None):
-        """半径 frame_radius の円形枠の内側に穴・画像を置く。
+        """半径 frame_radius の円形枠の内側に画像を置く。
 
-        plates: 穴・画像を作る原板 ``(出力位置, 番号)`` の集合。Noneなら全原板。
+        plates: 画像を作る原板 ``(出力位置, 番号)`` の集合。Noneなら全原板。
         """
         self.transformer = transformer
         self.regions = [region for region in range(len(transformer.LONGITUDE_REGIONS))
                         if plates is None or divmod(region, 2) in plates]
         self.units = {divmod(region, 2) for region in self.regions}
         self.settings = settings
-        self.radius = settings.min_diameter_mm * settings.scale / 2
-        # 最終寸法における丸め誤差も安全側へ寄せる。
-        self.pitch = (settings.min_diameter_mm + settings.min_web_mm) * settings.scale * (1 + 1e-10)
-        self.sites_per_side = max(1, math.floor(settings.cell_mm * settings.scale / self.pitch + 1e-8))
-        # 穴はセルを候補格子の整数倍にそろえる。画像には候補格子がないため、セル幅をそのまま使う。
-        self.cell = (self.sites_per_side * self.pitch if settings.render == "holes"
-                     else settings.cell_mm * settings.scale)
-        self.quantum_area = math.pi * self.radius ** 2
+        self.cell = settings.cell_mm * settings.scale
         self.reference_area = math.pi * transformer.radius ** 2 * settings.flux_gain
         self.frame_radius = frame_radius
         # 各セルに必要な開口面積（mm²）。キーは (出力位置, 番号, セルのx番号, y番号)。
@@ -258,54 +215,7 @@ class EtchingBuilder:
                 x, y = self._plate_corner(unit, lon, lat)
                 fractions.append(self.cells.get((*unit, math.floor(x / self.cell), math.floor(y / self.cell)), 0.)
                                  / self.cell ** 2)
-        limited = np.minimum(fractions, 1.) if self.settings.render == "holes" else soft_limit(fractions)
-        return float(limited.mean())
-
-    def _candidates(self, unit, ix, iy):
-        n = self.sites_per_side
-        for j in range(n):
-            y = (iy * n + j + .5) * self.pitch
-            for i in range(n):
-                x = (ix * n + i + .5) * self.pitch
-                # 枠外で穴が切れたり、周囲の金属幅が不足するのを避ける。
-                margin = self.radius + self.settings.min_web_mm * self.settings.scale
-                if math.hypot(x, y) + margin > self.frame_radius:
-                    continue
-                sp = self.transformer.inverse_transform_unit(x, y, *unit)
-                if unit not in dict(self._units_of(*sp.to_galactic())):
-                    continue
-                yield x, y
-
-    def build(self):
-        """穴と、原板ごとの ``{plate, holes, requested_area_mm2, capacity_loss_area_mm2}`` を返す。"""
-        holes, plates = _Holes(), []
-        for region in self.regions:
-            unit = divmod(region, 2)
-            rng = random.Random(self.settings.seed + region)
-            # 蛇行順の誤差繰越。各セルの誤差は最小穴1個未満、原板全体では半個以内。
-            keys = sorted((key for key in self.cells if key[:2] == unit),
-                          key=lambda key: (key[3], key[2] if key[3] % 2 == 0 else -key[2]))
-            carry = .5
-            requested = achievable = 0.
-            hole_count = 0
-            for key in keys:
-                area = self.cells[key]
-                requested += area
-                candidates = list(self._candidates(unit, key[2], key[3]))
-                target = min(area / self.quantum_area, len(candidates))
-                achievable += target * self.quantum_area
-                number = min(len(candidates), math.floor(target + carry))
-                carry += target - number
-                rng.shuffle(candidates)
-                for x, y in candidates[:number]:
-                    holes.append(x, y, region)
-                hole_count += number
-            plates.append({
-                "plate": ("N" if unit[0] == 0 else "S") + str(unit[1]),
-                "holes": hole_count, "requested_area_mm2": requested,
-                "capacity_loss_area_mm2": max(0., requested - achievable),
-            })
-        return holes, plates
+        return float(soft_limit(fractions).mean())
 
     def build_raster(self):
         """開口率の画像と、原板ごとの ``{plate, max_open_fraction, open_area_mm2, requested_area_mm2,

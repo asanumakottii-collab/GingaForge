@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-from .config import etching_prefix, positive_number
+from .config import positive_number
 from .galaxy_geometry import LATITUDE_LIMIT, SKY_LONGITUDES
 
 # 明るさの測り方と、光量の地図の列。
@@ -63,7 +63,7 @@ class LightSettings:
 
     @classmethod
     def from_properties(cls, props):
-        prefix = etching_prefix(props)
+        prefix = "galaxy.ohp"
         band = props.get(f"{prefix}.band", "scotopic").strip().lower()
         if band not in BANDS:
             raise ValueError(f"{prefix}.band: {'・'.join(BANDS)} のいずれかを指定してください。")

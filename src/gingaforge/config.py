@@ -30,14 +30,6 @@ def output_directory(config_path, *parts):
     return config_path.parent.joinpath("output", config_path.stem, *parts)
 
 
-def etching_prefix(props):
-    """光の仕上げ・描き方の設定の接頭辞。金属エッチング用は galaxy.etch、OHP印刷用は galaxy.ohp で、中身は同じ設定。"""
-    prefixes = {p for p in ("galaxy.etch", "galaxy.ohp") if any(k.startswith(p + ".") for k in props)}
-    if len(prefixes) > 1:
-        raise ValueError("galaxy.etch.* と galaxy.ohp.* は同じ設定です。どちらか一方だけで書いてください。")
-    return prefixes.pop() if prefixes else "galaxy.etch"
-
-
 def positive_number(props, key, default, *, allow_zero=False):
     try:
         value = float(props.get(key, default))

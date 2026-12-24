@@ -6,13 +6,19 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from gingaforge.gaia_etch import GalaxyTransformer, _init_galaxy_transformer, _init_plate_writer
+from gingaforge.gaia_ohp import GalaxyTransformer, _init_galaxy_transformer, _init_plate_writer
 from gingaforge.galaxy_geometry import lens_distance
 from gingaforge.models import SpherePosition
+import numpy as np
 
 
 def _position(longitude, latitude=0.):
     return SpherePosition.from_galactic(longitude, latitude)
+
+
+def _write_square(writer, dir_, index):
+    """原板の中心に、1 mm四方の光を通す画像を置く。"""
+    writer.write_image(dir_, index, np.full((2, 2), 255, np.uint8), -.5, -.5, 1., 1.)
 
 
 class GalacticCoordinatesTests(unittest.TestCase):
@@ -110,18 +116,19 @@ class GalaxyTransformerTests(unittest.TestCase):
                     self.assertAlmostEqual(lens * north / forward, position.xmm, places=10)
                     self.assertAlmostEqual(-lens * east / forward, position.ymm, places=10)
 
-    def test_default_focal_length_gives_about_14_mm_plates(self):
-        transformer = GalaxyTransformer(0.125, 6500., 0., 0., 50., 19.)
-        self.assertAlmostEqual(19.0563, transformer.lens_distance(0, 0), places=4)
+    def test_bundled_focal_length_gives_about_24_mm_plates(self):
+        # gaia-ohp.properties の寸法。
+        transformer = GalaxyTransformer(0.038, 6500., 0., 0., 400., 30.)
+        self.assertAlmostEqual(30.1490, transformer.lens_distance(0, 0), places=4)
         # N0（銀経40〜80度）。銀経40度幅・銀緯40度幅の正方形の空。
         top, bottom = (transformer.transform_unit(_position(l), 0, 0) for l in (40., 80.))
         side = transformer.transform_unit(_position(60., 20.), 0, 0)
         corner = transformer.transform_unit(_position(40., 20.), 0, 0)
-        self.assertAlmostEqual(14.03, top.ymm - bottom.ymm, places=2)
+        self.assertAlmostEqual(23.61, top.ymm - bottom.ymm, places=2)
         # 平らな原板では、銀緯±20度の境界は両端ほど広がる。
-        self.assertAlmostEqual(14.03, 2 * side.xmm, places=2)
-        self.assertAlmostEqual(14.94, 2 * corner.xmm, places=2)
-        self.assertLess(math.hypot(corner.xmm, corner.ymm), 15.)  # gaia-ohp の直径30 mmの枠に収まる
+        self.assertAlmostEqual(23.61, 2 * side.xmm, places=2)
+        self.assertAlmostEqual(25.25, 2 * corner.xmm, places=2)
+        self.assertLess(math.hypot(corner.xmm, corner.ymm), 25.)  # 直径50 mmの枠に収まる
 
     def test_scale_shrinks_whole_geometry(self):
         for horizontal, vertical in ((0., 0.), (355., 200.)):
@@ -167,11 +174,11 @@ class GalaxyOutputTests(unittest.TestCase):
                         props = {"scale": "2"}
                         if configured is not None:
                             props["plate.frame-diameter"] = configured
-                        with _init_plate_writer(props, Path(directory, "gaia-etch.properties"), pdf) as writer:
+                        with _init_plate_writer(props, Path(directory, "gaia-ohp.properties"), pdf) as writer:
                             self.assertEqual(expected, writer.r)
                             writer.write_frames()
                         if not pdf:
-                            for page in Path(directory, "output", "gaia-etch", "normal").glob("*.svg"):
+                            for page in Path(directory, "output", "gaia-ohp", "normal").glob("*.svg"):
                                 for frame in ET.parse(page).getroot().findall("{http://www.w3.org/2000/svg}circle"):
                                     self.assertEqual(f"{expected}mm", frame.get("r"))
 
@@ -181,17 +188,19 @@ class GalaxyOutputTests(unittest.TestCase):
             with _init_plate_writer(props, Path(directory, "gaia-ohp.properties")) as writer:
                 self.assertEqual(15., writer.r)
                 writer.write_frames()
-                # 円の内側、外接正方形の角（円の外側）、円の外側。
-                writer.write_hole(0, 0, 10., -10., .01)
-                writer.write_hole(0, 0, 14., 14., .01)
-                writer.write_hole(0, 0, 15.01, 0., .01)
+                # 枠より大きい画像。
+                writer.write_image(0, 0, np.full((2, 2), 255, np.uint8), -20., -20., 40., 40.)
             root = ET.parse(Path(directory, "output", "gaia-ohp", "inverted", "gaia-ohp-0.svg")).getroot()
             namespace = "{http://www.w3.org/2000/svg}"
             self.assertEqual([], root.findall(namespace + "rect"))
-            circles = root.findall(namespace + "circle")
-            frames = [c for c in circles if c.get("stroke")]
+            frames = root.findall(namespace + "circle")
             self.assertEqual(["15.0mm"] * 4, [c.get("r") for c in frames])
-            self.assertEqual(1, len(circles) - len(frames))
+            # 枠の外にはみ出す画像は、枠と同じ円で切り抜く。
+            clip, = root.findall(namespace + "clipPath")
+            image, = root.findall(namespace + "image")
+            circle, = clip
+            self.assertEqual(f"url(#{clip.get('id')})", image.get("clip-path"))
+            self.assertIn([circle.get(k) for k in ("cx", "cy", "r")], [[f.get(k) for k in ("cx", "cy", "r")] for f in frames])
 
     def test_config_name_and_color_invert_select_output(self):
         for value, folder in (("no", "normal"), ("yes", "inverted"), ("y", "inverted")):
@@ -204,25 +213,14 @@ class GalaxyOutputTests(unittest.TestCase):
         for value in ("-1", "nan", "inf"):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, "plate.frame-diameter"):
-                    _init_plate_writer({"plate.frame-diameter": value}, "gaia-etch.properties")
-
-    def test_holes_outside_frame_are_skipped(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with _init_plate_writer({}, Path(directory, "gaia-etch.properties")) as writer:
-                writer.write_frames()
-                writer.write_hole(0, 0, 0., -writer.r, .01)
-                writer.write_hole(0, 0, writer.r + .01, 0., .01)
-                writer.write_hole(1, 1, 0., math.nan, .01)
-            holes = [c for page in Path(directory, "output", "gaia-etch", "normal").glob("*.svg")
-                     for c in ET.parse(page).getroot().findall("{http://www.w3.org/2000/svg}circle") if not c.get("stroke")]
-            self.assertEqual(1, len(holes))
+                    _init_plate_writer({"plate.frame-diameter": value}, "gaia-ohp.properties")
 
     def test_svg_creates_all_four_frames_without_stars(self):
         with tempfile.TemporaryDirectory() as directory:
-            with _init_plate_writer({}, Path(directory, "gaia-etch.properties")) as writer:
+            with _init_plate_writer({}, Path(directory, "gaia-ohp.properties")) as writer:
                 writer.write_frames()
-            pages = sorted(Path(directory, "output", "gaia-etch", "normal").glob("*.svg"))
-            self.assertEqual(["gaia-etch-0.svg"], [p.name for p in pages])
+            pages = sorted(Path(directory, "output", "gaia-ohp", "normal").glob("*.svg"))
+            self.assertEqual(["gaia-ohp-0.svg"], [p.name for p in pages])
             root = ET.parse(pages[0]).getroot()
             self.assertEqual(4, len(root.findall("{http://www.w3.org/2000/svg}circle")))
             # 既定は空でつながる順に、上から1枚ずつ。
@@ -234,38 +232,36 @@ class GalaxyOutputTests(unittest.TestCase):
     def test_select_order_and_per_column_split_pages(self):
         with tempfile.TemporaryDirectory() as directory:
             props = {"plate.select": "S0, N1, N0", "plate.per-column": "2", "plate.frame-diameter": "40"}
-            with _init_plate_writer(props, Path(directory, "gaia-etch.properties")) as writer:
+            with _init_plate_writer(props, Path(directory, "gaia-ohp.properties")) as writer:
                 self.assertEqual(148.5, writer.slot_height)
-                writer.write_hole(1, 0, 0., 0., .5)
-            pages = sorted(Path(directory, "output", "gaia-etch", "normal").glob("*.svg"))
-            self.assertEqual(["gaia-etch-0.svg", "gaia-etch-1.svg"], [p.name for p in pages])
+                _write_square(writer, 1, 0)
+            pages = sorted(Path(directory, "output", "gaia-ohp", "normal").glob("*.svg"))
+            self.assertEqual(["gaia-ohp-0.svg", "gaia-ohp-1.svg"], [p.name for p in pages])
             labels = [[e.text for e in ET.parse(page).getroot().findall("{http://www.w3.org/2000/svg}text")]
                       for page in pages]
             self.assertEqual([["S0", "N1"], ["N0"]], labels)
-            holes = [c for c in ET.parse(pages[0]).getroot().findall("{http://www.w3.org/2000/svg}circle")
-                     if not c.get("stroke")]
-            self.assertEqual([("105.0mm", "74.25mm")], [(c.get("cx"), c.get("cy")) for c in holes])
+            images = ET.parse(pages[0]).getroot().findall("{http://www.w3.org/2000/svg}image")
+            self.assertEqual([("104.5mm", "73.75mm")], [(e.get("x"), e.get("y")) for e in images])
 
     def test_repeat_copies_the_order(self):
         with tempfile.TemporaryDirectory() as directory:
             props = {"plate.select": "N1, N0", "plate.repeat": "3", "plate.frame-diameter": "40"}
-            with _init_plate_writer(props, Path(directory, "gaia-etch.properties")) as writer:
-                writer.write_hole(0, 0, 0., 0., .5)
-            root = ET.parse(Path(directory, "output", "gaia-etch", "normal", "gaia-etch-0.svg")).getroot()
+            with _init_plate_writer(props, Path(directory, "gaia-ohp.properties")) as writer:
+                _write_square(writer, 0, 0)
+            root = ET.parse(Path(directory, "output", "gaia-ohp", "normal", "gaia-ohp-0.svg")).getroot()
             self.assertEqual(["N1", "N0"] * 3, [e.text for e in root.findall("{http://www.w3.org/2000/svg}text")])
-            holes = [float(c.get("cy")[:-2]) for c in root.findall("{http://www.w3.org/2000/svg}circle")
-                     if not c.get("stroke")]
-            self.assertEqual([74.25, 173.25, 272.25], holes)
+            images = [float(e.get("y")[:-2]) for e in root.findall("{http://www.w3.org/2000/svg}image")]
+            self.assertEqual([73.75, 172.75, 271.75], images)
 
     def test_removed_layout_keys_are_rejected(self):
         for key in ("plate.column", "plate.row", "row.count"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"{key} は廃止"):
-                _init_plate_writer({key: "1"}, "gaia-etch.properties")
+                _init_plate_writer({key: "1"}, "gaia-ohp.properties")
         for props, message in (({"plate.select": "N0, N0"}, "2回"), ({"plate.select": "N0, X1"}, "plate.select"),
                                ({"plate.per-column": "-1"}, "plate.per-column"),
                                ({"plate.repeat": "0"}, "plate.repeat")):
             with self.subTest(props=props), self.assertRaisesRegex(ValueError, message):
-                _init_plate_writer(props, "gaia-etch.properties")
+                _init_plate_writer(props, "gaia-ohp.properties")
 
     @unittest.skipUnless(importlib.util.find_spec("reportlab") and importlib.util.find_spec("pypdf"),
                          "ReportLab and pypdf are required for PDF tests")
@@ -273,9 +269,9 @@ class GalaxyOutputTests(unittest.TestCase):
         from pypdf import PdfReader
 
         with tempfile.TemporaryDirectory() as directory:
-            with _init_plate_writer({}, Path(directory, "gaia-etch.properties"), pdf=True) as writer:
+            with _init_plate_writer({}, Path(directory, "gaia-ohp.properties"), pdf=True) as writer:
                 writer.write_frames()
-            pages = sorted(Path(directory, "output", "gaia-etch", "normal").glob("*.pdf"))
+            pages = sorted(Path(directory, "output", "gaia-ohp", "normal").glob("*.pdf"))
             self.assertEqual(1, len(pages))
             pdf = PdfReader(pages[0])
             self.assertEqual(1, len(pdf.pages))
@@ -287,11 +283,11 @@ class GalaxyOutputTests(unittest.TestCase):
         from pypdf import PdfReader
 
         with tempfile.TemporaryDirectory() as directory:
-            with _init_plate_writer({}, Path(directory, "gaia-etch.properties"), pdf=True, mirrored=True) as writer:
-                writer.write_hole(0, 0, 10., 0., .5)
-            folder = Path(directory, "output", "gaia-etch", "normal")
-            self.assertEqual(["gaia-etch.pdf"], [p.name for p in folder.glob("*.pdf")])
-            normal, mirrored = PdfReader(folder / "gaia-etch.pdf").pages
+            with _init_plate_writer({}, Path(directory, "gaia-ohp.properties"), pdf=True, mirrored=True) as writer:
+                _write_square(writer, 0, 0)
+            folder = Path(directory, "output", "gaia-ohp", "normal")
+            self.assertEqual(["gaia-ohp.pdf"], [p.name for p in folder.glob("*.pdf")])
+            normal, mirrored = PdfReader(folder / "gaia-ohp.pdf").pages
             self.assertEqual(["N1", "N0", "S0", "S1"], normal.extract_text().split())
             front = normal.get_contents().get_data().decode()
             back = mirrored.get_contents().get_data().decode()
@@ -312,14 +308,14 @@ class GalaxyOutputTests(unittest.TestCase):
         for mirrored, expected in ((False, [["N1", "N0"], ["S0"]]),
                                    (True, [["N1", "N0"], ["N1", "N0"], ["S0"], ["S0"]])):
             with self.subTest(mirrored=mirrored), tempfile.TemporaryDirectory() as directory:
-                with _init_plate_writer(props, Path(directory, "gaia-etch.properties"), pdf=True,
+                with _init_plate_writer(props, Path(directory, "gaia-ohp.properties"), pdf=True,
                                         mirrored=mirrored) as writer:
                     # 用紙をまたいで、後の用紙から先に描いても、ページは用紙の順。
-                    writer.write_hole(1, 0, 0., 0., .5)
-                    writer.write_hole(0, 1, 0., 0., .5)
-                folder = Path(directory, "output", "gaia-etch", "normal")
-                self.assertEqual(["gaia-etch.pdf"], [p.name for p in folder.iterdir()])
-                pages = PdfReader(folder / "gaia-etch.pdf").pages
+                    _write_square(writer, 1, 0)
+                    _write_square(writer, 0, 1)
+                folder = Path(directory, "output", "gaia-ohp", "normal")
+                self.assertEqual(["gaia-ohp.pdf"], [p.name for p in folder.iterdir()])
+                pages = PdfReader(folder / "gaia-ohp.pdf").pages
                 self.assertEqual(expected, [page.extract_text().split() for page in pages])
                 if mirrored:
                     # 偶数ページ（裏）だけが左右反転で、直前の表と同じ描画内容を呼び出す。

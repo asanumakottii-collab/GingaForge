@@ -3,8 +3,8 @@ import unittest
 
 import numpy as np
 
-from gingaforge.galaxy_etching import EtchingBuilder, EtchingSettings
 from gingaforge.galaxy_geometry import LATITUDE_LIMIT, SKY_LONGITUDES, GalaxyTransformer
+from gingaforge.galaxy_plate import PlateBuilder, PlateSettings
 from gingaforge.models import SpherePosition
 from gingaforge.sky_light import (CHECK_REGIONS, DIFFUSE_SIGMA_DEG, LightSettings, _blur, _solid_angle, fade_gain,
                                   finish_light, mean_brightness, replace_structure, star_light, subtract_background,
@@ -27,21 +27,18 @@ def map_of(brightness):
 
 
 class SettingsTests(unittest.TestCase):
-    def test_both_prefixes_and_defaults(self):
+    def test_settings_and_defaults(self):
         self.assertEqual(LightSettings("scotopic", 0., 0., 0., 0.), LightSettings.from_properties({}))
         values = {"band": "V", "diffuse-fraction": ".3", "background-subtract": "1.3",
                   "fade.width-deg": "15", "fade.latitude-width-deg": "5", "structure-scale-deg": "4"}
-        for prefix in ("galaxy.etch", "galaxy.ohp"):
-            self.assertEqual(LightSettings("v", .3, 1.3, 15., 5., 4.), LightSettings.from_properties(
-                {f"{prefix}.{key}": value for key, value in values.items()}))
+        self.assertEqual(LightSettings("v", .3, 1.3, 15., 5., 4.), LightSettings.from_properties(
+            {f"galaxy.ohp.{key}": value for key, value in values.items()}))
 
     def test_invalid_settings_fail(self):
         for key, value in (("band", "photopic"), ("diffuse-fraction", "-.1"), ("background-subtract", "nan"),
                            ("fade.width-deg", "-1"), ("fade.latitude-width-deg", "x"), ("structure-scale-deg", "-4")):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"galaxy.ohp.{key}"):
                 LightSettings.from_properties({f"galaxy.ohp.{key}": value})
-        with self.assertRaisesRegex(ValueError, "どちらか一方"):
-            LightSettings.from_properties({"galaxy.etch.band": "g", "galaxy.ohp.band": "g"})
 
 
 class StarLightTests(unittest.TestCase):
@@ -258,7 +255,7 @@ class SkyMapTests(unittest.TestCase):
     def test_open_fraction_of_a_region_across_two_plates(self):
         light = finish_light(map_of(np.full(SHAPE, 4.)), LightSettings())
         transformer = GalaxyTransformer(.038, 6500., 0., 0., 400., 30.)
-        builder = EtchingBuilder(transformer, EtchingSettings(render="gray"), 25.)
+        builder = PlateBuilder(transformer, PlateSettings(render="gray"), 25.)
         for sky_bin in light.bins():
             builder.add_bin(*sky_bin)
         # 銀経80度は N0 と N1 の境目。一様な空なら、またぐ範囲も両側の範囲とほぼ同じ開口率になる。
@@ -267,7 +264,7 @@ class SkyMapTests(unittest.TestCase):
         for side in sides:
             self.assertAlmostEqual(1., side / across, delta=.06)
         # 作らない原板にかかる範囲は求めない。
-        single = EtchingBuilder(transformer, EtchingSettings(render="gray"), 25., {(0, 0)})
+        single = PlateBuilder(transformer, PlateSettings(render="gray"), 25., {(0, 0)})
         self.assertIsNone(single.mean_open_fraction((78., 82., 0., 3.)))
         self.assertEqual(0., single.mean_open_fraction((60., 62., 0., 3.)))
 
@@ -286,7 +283,7 @@ class SkyMapTests(unittest.TestCase):
         light = finish_light(map_of(sky), LightSettings(diffuse_fraction=.3, background_subtract=1.))
         self.assertGreater((light.plate == 0).mean(), .05)
         transformer = GalaxyTransformer(.038, 6500., 0., 0., 400., 30.)
-        builder = EtchingBuilder(transformer, EtchingSettings(cell_mm=.056, flux_gain=.7, render="gray"), 25.)
+        builder = PlateBuilder(transformer, PlateSettings(cell_mm=.056, flux_gain=.7, render="gray"), 25.)
         for sky_bin in light.bins():
             builder.add_bin(*sky_bin)
 
